@@ -1,0 +1,161 @@
+<div align="center">
+
+<img src="assets/hg_prism_256.png" width="128" alt="HG Prism">
+
+# HG Prism（棱镜）
+
+**基于 Rust 与 Direct2D 打造的 Windows 原生极速截图、贴图、离线 OCR、滚动长截图与双语翻译工具**
+
+[![Version](https://img.shields.io/badge/Version-v1.0.0-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-jietu/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-jietu/releases/latest)
+[![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![CI](https://github.com/sunshineBoy-code/hg-jietu/actions/workflows/ci.yml/badge.svg)](https://github.com/sunshineBoy-code/hg-jietu/actions/workflows/ci.yml)
+
+</div>
+
+---
+
+## 立即下载（Download）
+
+单文件绿色免安装（约 1.5 MB），无需任何第三方运行时依赖，双击即用：
+
+- **直接下载 Windows 64位单文件版**：[HGPrism.exe (Latest)](https://github.com/sunshineBoy-code/hg-jietu/releases/latest/download/HGPrism.exe)
+- **SHA-256 校验文件**：[HGPrism.exe.sha256](https://github.com/sunshineBoy-code/hg-jietu/releases/latest/download/HGPrism.exe.sha256)
+- **全部历史版本**：[GitHub Releases](https://github.com/sunshineBoy-code/hg-jietu/releases)
+
+> 下载后可在 PowerShell 中运行 `Get-FileHash .\HGPrism.exe -Algorithm SHA256` 与 `.sha256` 校验文件比对完整性。
+
+---
+
+## 核心特性
+
+| 模块 | 能力亮点 |
+| :--- | :--- |
+| **极速捕获与色彩** | 基于 DXGI Desktop Duplication 持久缓存与自动降级机制，原生兼容 **HDR 10-bit（R10G10B10A2 / F16）** 与多显示器混合 DPI，按下热键毫秒级定格画面。 |
+| **智能窗口识别** | 自动枚举桌面顶层与子窗口边界，鼠标悬停即可高亮吸附目标窗口或控件区域，支持自由拖拽微调选区。 |
+| **像素放大镜取色** | 选区与悬停时实时显示高倍率像素放大镜，支持 HEX / RGB 颜色值读取，一键 `C` 键复制当前像素色值。 |
+| **矢量标注引擎** | 内置矩形、椭圆、箭头、直线、画笔、**荧光笔**、马赛克、序号与文字工具；按住 `Shift` 绘制正圆/正方形/水平垂直线；文字工具原生支持**中文 IME 候选框实时跟随**。 |
+| **独立 Direct2D 贴图** | 独立硬件加速桌面置顶窗口，支持截图贴图与**剪贴板纯文本便签**；支持滚轮缩放、透明度调节、**缩略图折叠/展开**以及**鼠标穿透（Click-Through）**，不遮挡底层操作。 |
+| **WinRT 离线 OCR** | 直接调用 Windows 内置 WinRT `Windows.Media.Ocr` 引擎，纯本地离线高精度识别中英文与多语言文字，零云端延迟、保护隐私。 |
+| **双语划屏翻译** | 内置 WinHTTP 免 Key 中英双语翻译通道，开箱即用；同时支持配置 **OpenAI 兼容自定义 API**（兼容 DeepSeek、硅基流动、本地 Ollama 等）获得更高质量翻译。 |
+| **抗固定顶栏滚动长截图** | 面向网页与长文档的自动滚轮捕获与图像拼接算法，智能过滤固定导航栏（Sticky Header）与重复帧，流畅输出高清长图。 |
+| **轻量驻留与维护** | 系统托盘低内存驻留，支持**开机自启**、TOML **配置热重载**（修改即生效）以及基于 GitHub Releases 的**自动检查更新与无感自更新**。 |
+
+---
+
+## 快捷键一览
+
+### 全局热键（可在配置文件中自定义）
+
+| 快捷键 | 功能说明 |
+| :--- | :--- |
+| `F1` | 启动区域截图 / 窗口智能捕获 |
+| `F2` | 启动滚动长截图（抗固定顶栏自动拼接） |
+| `F3` | 将剪贴板中的图片或纯文本直接贴图到桌面（便签模式） |
+
+### 截图选区与标注快捷键
+
+| 快捷键 | 功能说明 |
+| :--- | :--- |
+| `O` | 对当前选区执行 WinRT 离线 OCR 文字识别并复制结果 |
+| `T` | 对当前选区执行 OCR + 双语翻译（结果弹窗/复制） |
+| `L` | 从当前选区发起滚动长截图 |
+| `C` | 复制放大镜当前焦点像素的 HEX 色值 |
+| `Shift`（按住） | 约束矩形为正方形、椭圆为正圆、直线/箭头为 45° 步进对齐 |
+| `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做上一步矢量标注 |
+| `Ctrl + C` / `Enter` | 将当前选区（含标注）复制到剪贴板并退出截图 |
+| `Ctrl + S` | 另存为 PNG / JPEG 图片（默认命名 `HGPrism_YYYYMMDD_HHMMSS.png`） |
+| `Ctrl + T` | 将当前选区直接固定为桌面贴图窗口 |
+| `Esc` / 右键 | 取消当前工具或退出截图模式 |
+
+### 桌面贴图窗口（Pin）快捷键与交互
+
+| 操作 / 快捷键 | 功能说明 |
+| :--- | :--- |
+| 左键拖动 | 移动贴图窗口位置 |
+| 鼠标滚轮 | 等比缩放贴图尺寸 |
+| `Ctrl + 滚轮` | 调节贴图窗口透明度 |
+| 双击左键 | 切换**缩略图折叠 / 展开**状态 |
+| `Alt + X` / 右键菜单 | 切换**鼠标穿透**模式（可穿透点击下层窗口） |
+| `Ctrl + C` / `Ctrl + S` | 复制贴图内容 / 保存贴图到本地文件 |
+| `Esc` / 中键点击 | 关闭当前贴图窗口 |
+
+---
+
+## 配置说明
+
+配置文件位于 `%APPDATA%\jietu\config.toml`，首次运行自动生成。支持**热重载**，在托盘菜单点击「打开配置文件」编辑保存后即可立即生效（部分字段留空或省略时自动使用默认值）：
+
+```toml
+# 全局热键（支持 Ctrl / Alt / Shift / Win 组合，如 "Ctrl+Shift+A"）
+capture_hotkey = "F1"
+scroll_hotkey = "F2"
+pin_hotkey = "F3"
+
+# 保存与标注默认参数
+default_save_format = "png"   # 可选 "png" 或 "jpeg"
+jpeg_quality = 92
+default_color = "#FF3B30"
+default_stroke_width = 3.0
+default_font_size = 18.0
+mosaic_block_size = 10
+
+# 贴图缩放与透明度步进
+pin_zoom_step = 0.1
+pin_opacity_step = 0.1
+
+# WinRT 离线 OCR（"auto" 自动跟随系统语言，或指定如 "zh-Hans-CN"、"en-US"）
+ocr_language = "auto"
+
+# 双语翻译配置
+# translate_api_url 留空时自动使用内置 WinHTTP 免 Key 翻译通道
+translate_target_lang = "auto"   # "auto"（中英互译）、"zh"、"en" 等
+translate_api_url = ""           # 例如 "https://api.openai.com/v1/chat/completions"
+translate_api_key = ""           # 自定义 OpenAI 兼容 API Key
+
+# 滚动长截图参数
+scroll_max_frames = 30
+scroll_delay_ms = 260
+
+# 自动更新配置
+update_repo = "sunshineBoy-code/hg-jietu"
+update_manifest_url = ""
+auto_check_updates = true
+```
+
+---
+
+## 从源码构建
+
+### 环境要求
+
+- Windows 10 / 11 (x64)
+- [Rust 工具链](https://rustup.rs/)（Stable 1.75+，`x86_64-pc-windows-msvc`）
+- Visual Studio C++ Build Tools（包含 Windows 10/11 SDK）
+
+### 构建与验证
+
+```powershell
+# 克隆仓库
+git clone https://github.com/sunshineBoy-code/hg-jietu.git
+cd hg-jietu
+
+# 运行单元测试
+cargo test
+
+# 运行 Clippy 静态检查（零警告要求）
+cargo clippy --all-targets -- -D warnings
+
+# 编译 Release 单文件可执行程序（输出 HGPrism.exe）
+cargo build --release
+```
+
+---
+
+## 贡献指南
+
+本仓库的 `main` 分支已启用分支保护规则，**禁止直接向 `main` 推送提交**：
+
+1. 从 `main` 检出功能或修复分支（如 `git checkout -b feat/your-feature`）。
+2. 完成修改后，确保本地通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`。
+3. 推送分支并创建 Pull Request，等待 GitHub Actions `CI / verify` 检查全部通过并完成代码评审后合并。
