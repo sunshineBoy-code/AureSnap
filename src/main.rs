@@ -141,6 +141,7 @@ struct ControllerState {
     tray: Option<TrayIcon>,
     pin_manager: PinManager,
     in_capture: bool,
+    waiting_capture: bool,
     update_in_progress: bool,
     shutting_down: Arc<AtomicBool>,
     taskbar_created_msg: u32,
@@ -574,6 +575,7 @@ fn dispatch_scroll_action(
     match result {
         Ok(ScrollCaptureAction::Cancelled) => {}
         Ok(ScrollCaptureAction::CopyToClipboard(img)) => {
+            tray::auto_save(hwnd, &img, cfg);
             if let Err(err) = clipboard::copy_image_to_clipboard(&img) {
                 tray::show_balloon_tip(hwnd, "图片复制失败", &err);
             }
@@ -586,6 +588,7 @@ fn dispatch_scroll_action(
             screen_x,
             screen_y,
         }) => {
+            tray::auto_save(hwnd, &image, cfg);
             create_pin(hwnd, cell, image, screen_x, screen_y);
         }
         Err(err) => {
@@ -599,6 +602,10 @@ fn trigger_scroll_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return;
         };
+        if state.waiting_capture {
+            tray::show_balloon_tip(hwnd, "正在等待延迟截图", "请先按截图快捷键取消");
+            return;
+        }
         if state.in_capture {
             return;
         }
@@ -628,7 +635,38 @@ fn trigger_scroll_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
     }
 }
 
+const CAPTURE_TIMER: usize = 710;
+
 fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
+    use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    let Ok(mut state) = cell.try_borrow_mut() else {
+        return;
+    };
+    if state.waiting_capture {
+        unsafe {
+            let _ = KillTimer(hwnd, CAPTURE_TIMER);
+        }
+        state.waiting_capture = false;
+        drop(state);
+        tray::show_balloon_tip(hwnd, "HG Prism", "已取消延迟截图");
+        return;
+    }
+    if state.in_capture {
+        return;
+    }
+    let delay = state.config.capture_delay_secs;
+    if matches!(delay, 3 | 5 | 10) {
+        state.waiting_capture = unsafe { SetTimer(hwnd, CAPTURE_TIMER, delay * 1000, None) } != 0;
+        if !state.waiting_capture {
+            tray::show_balloon_tip(hwnd, "延迟截图失败", "无法启动计时器");
+        }
+        return;
+    }
+    drop(state);
+    capture_now(hwnd, cell);
+}
+
+fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
     let cfg = {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return;
@@ -670,6 +708,7 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
     match action {
         OverlayAction::Cancelled => {}
         OverlayAction::CopyToClipboard(img) => {
+            tray::auto_save(hwnd, &img, &cfg);
             if let Err(err) = clipboard::copy_image_to_clipboard(&img) {
                 tray::show_balloon_tip(hwnd, "图片复制失败", &err);
             }
@@ -682,6 +721,7 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
             screen_x,
             screen_y,
         } => {
+            tray::auto_save(hwnd, &image, &cfg);
             create_pin(hwnd, cell, image, screen_x, screen_y);
         }
         OverlayAction::CopyColor(color_text) => {
@@ -897,6 +937,16 @@ unsafe extern "system" fn controller_wnd_proc(
     }
 
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == CAPTURE_TIMER => {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, CAPTURE_TIMER);
+            let pending = cell.try_borrow_mut().is_ok_and(|mut state| {
+                std::mem::take(&mut state.waiting_capture)
+            });
+            if pending {
+                capture_now(hwnd, cell);
+            }
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             match wparam.0 as i32 {
                 HOTKEY_ID_CAPTURE => trigger_capture(hwnd, cell),
@@ -945,6 +995,24 @@ unsafe extern "system" fn controller_wnd_proc(
                     }
                 }
                 IDM_AUTOSTART => toggle_autostart(hwnd),
+                tray::IDM_SETTINGS => {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if state.in_capture || state.waiting_capture {
+                            tray::show_balloon_tip(hwnd, "请先完成或取消截图", "再打开设置中心");
+                            return LRESULT(0);
+                        }
+                        state.in_capture = true;
+                    } else {
+                        return LRESULT(0);
+                    }
+                    let saved = ui::settings::show(hwnd);
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.in_capture = false;
+                    }
+                    if saved {
+                        reload_config_and_hotkeys(hwnd, cell, "设置已保存并生效");
+                    }
+                }
                 IDM_HOTKEY_SETTINGS => {
                     let cfg_opt = cell.try_borrow().ok().map(|s| s.config.clone());
                     if let Some(cfg) = cfg_opt {
@@ -1051,6 +1119,7 @@ fn main() {
         tray: None,
         pin_manager: PinManager::new(),
         in_capture: false,
+        waiting_capture: false,
         update_in_progress: false,
         shutting_down: Arc::clone(&shutting_down),
         taskbar_created_msg,
@@ -1113,6 +1182,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_capture_shortcut_cancels_pending_timer() {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0,
+                HWND::default(), None, GetModuleHandleW(None).unwrap(), None,
+            ).unwrap()
+        };
+        let cell = RefCell::new(ControllerState {
+            config: AppConfig { capture_delay_secs: 3, ..Default::default() },
+            tray: None,
+            pin_manager: PinManager::new(),
+            in_capture: false,
+            waiting_capture: false,
+            update_in_progress: false,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            taskbar_created_msg: 0,
+        });
+        trigger_capture(hwnd, &cell);
+        assert!(cell.borrow().waiting_capture);
+        trigger_capture(hwnd, &cell);
+        assert!(!cell.borrow().waiting_capture);
+        assert!(!cell.borrow().in_capture);
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
 
     #[test]
     fn truncate_release_notes_handles_empty_short_and_multibyte_text() {

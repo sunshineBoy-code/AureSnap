@@ -26,6 +26,9 @@ pub struct AppConfig {
     pub overlay_pin_hotkey: String,
     pub undo_hotkey: String,
     pub redo_hotkey: String,
+    pub auto_save: bool,
+    pub save_directory: String,
+    pub capture_delay_secs: u32,
     pub default_save_format: String,
     pub jpeg_quality: u8,
     pub default_color: String,
@@ -62,6 +65,9 @@ impl Default for AppConfig {
             overlay_pin_hotkey: "Ctrl+T".to_string(),
             undo_hotkey: "Ctrl+Z".to_string(),
             redo_hotkey: "Ctrl+Y".to_string(),
+            auto_save: false,
+            save_directory: String::new(),
+            capture_delay_secs: 0,
             default_save_format: "png".to_string(),
             jpeg_quality: 92,
             default_color: "#FF3B30".to_string(),
@@ -396,6 +402,9 @@ mod tests {
         // Partial legacy TOML should keep defaults for omitted fields including v1.0.0 updater settings
         fs::write(&path, "capture_hotkey = \"F4\"\npin_hotkey = \"F5\"\n").expect("write partial");
         let partial = AppConfig::load_from_path(&path).unwrap();
+        assert!(!partial.auto_save);
+        assert_eq!(partial.capture_delay_secs, 0);
+        assert!(partial.save_directory.is_empty());
         assert_eq!(partial.capture_hotkey, "F4");
         assert_eq!(partial.scroll_hotkey, "F2");
         assert_eq!(partial.pin_hotkey, "F5");
