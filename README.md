@@ -6,7 +6,7 @@
 
 **基于 Rust 与 Direct2D 打造的 Windows 原生极速截图、贴图、离线 OCR、滚动长截图与双语翻译工具**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.0-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
+[![Version](https://img.shields.io/badge/Version-v1.0.1-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![CI](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml/badge.svg)](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml)

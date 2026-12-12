@@ -79,11 +79,37 @@ fn recognize_on_mta_thread(
     let engine = create_ocr_engine(lang_hint)?;
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(64);
 
-    let (ocr_w, ocr_h, prepared_bgra) = prepare_ocr_bgra(width, height, &bgra, max_dim);
+    let pass1 = prepare_pass1_bgra(width, height, &bgra, max_dim);
+    let (ocr_w, ocr_h) = (pass1.width, pass1.height);
 
+    // Pass 1: Fast path (smart border padding + smooth bilinear upscaling/downscaling).
+    let text = recognize_bgra_buffer(&engine, ocr_w, ocr_h, &pass1.bgra)?;
+    if !text.trim().is_empty() {
+        return Ok(text);
+    }
+
+    // Pass 2: Low-contrast / light-text / dark-mode enhancement.
+    let luma = extract_inverted_luma(&pass1);
+    let pass2_bgra = prepare_pass2_contrast_bgra(&pass1, &luma);
+    let text = recognize_bgra_buffer(&engine, ocr_w, ocr_h, &pass2_bgra)?;
+    if !text.trim().is_empty() {
+        return Ok(text);
+    }
+
+    // Pass 3: Anti-Emoji local adaptive binarization.
+    let pass3_bgra = prepare_pass3_adaptive_bgra(&pass1, &luma);
+    recognize_bgra_buffer(&engine, ocr_w, ocr_h, &pass3_bgra)
+}
+
+fn recognize_bgra_buffer(
+    engine: &OcrEngine,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Result<String, String> {
     let writer = DataWriter::new().map_err(|e| format!("创建 WinRT DataWriter 失败: {e}"))?;
     writer
-        .WriteBytes(&prepared_bgra)
+        .WriteBytes(bgra)
         .map_err(|e| format!("写入图像字节到 WinRT 缓冲区失败: {e}"))?;
     let buffer = writer
         .DetachBuffer()
@@ -92,8 +118,8 @@ fn recognize_on_mta_thread(
     let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
-        ocr_w as i32,
-        ocr_h as i32,
+        width as i32,
+        height as i32,
         BitmapAlphaMode::Premultiplied,
     )
     .map_err(|e| format!("创建 WinRT SoftwareBitmap 失败: {e}"))?;
@@ -166,9 +192,477 @@ fn create_ocr_engine(lang_hint: &str) -> Result<OcrEngine, String> {
     )
 }
 
+/// Output of Pass 1 preprocessing (alpha-composited, bilinearly resampled, and border-padded).
+#[derive(Debug, Clone)]
+pub(crate) struct Pass1Image {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pad_x: u32,
+    pub(crate) pad_y: u32,
+    pub(crate) upscale_factor: u32,
+    pub(crate) bgra: Vec<u8>,
+}
+
+/// Composites transparent BGRA pixels over an opaque white background.
+fn composite_alpha_over_white(bgra: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; bgra.len()];
+    for (src_px, dst_px) in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = src_px[3] as u16;
+        if a == 255 {
+            dst_px.copy_from_slice(src_px);
+        } else {
+            let inv = 255 - a;
+            dst_px[0] = ((src_px[0] as u16 * a + 255 * inv + 127) / 255) as u8;
+            dst_px[1] = ((src_px[1] as u16 * a + 255 * inv + 127) / 255) as u8;
+            dst_px[2] = ((src_px[2] as u16 * a + 255 * inv + 127) / 255) as u8;
+            dst_px[3] = 255;
+        }
+    }
+    out
+}
+
+/// Resamples an opaque BGRA image using center-aligned bilinear interpolation.
+fn bilinear_resize_bgra(
+    src_w: u32,
+    src_h: u32,
+    src: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+
+    let mut out = vec![0u8; dw * dh * 4];
+    let src_stride = sw * 4;
+    let dst_stride = dw * 4;
+    let scale_x = src_w as f64 / dst_w as f64;
+    let scale_y = src_h as f64 / dst_h as f64;
+    let max_x = (sw - 1) as f64;
+    let max_y = (sh - 1) as f64;
+
+    // Precompute horizontal interpolation indices and weights for speed.
+    let mut x0_lut = Vec::with_capacity(dw);
+    let mut x1_lut = Vec::with_capacity(dw);
+    let mut fx_lut = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx = ((dx as f64 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(sw - 1);
+        x0_lut.push(x0 * 4);
+        x1_lut.push(x1 * 4);
+        fx_lut.push((sx - x0 as f64) as f32);
+    }
+
+    for dy in 0..dh {
+        let sy = ((dy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = (sy - y0 as f64) as f32;
+        let inv_fy = 1.0 - fy;
+
+        let row0 = y0 * src_stride;
+        let row1 = y1 * src_stride;
+        let dst_row = dy * dst_stride;
+
+        for dx in 0..dw {
+            let ox0 = x0_lut[dx];
+            let ox1 = x1_lut[dx];
+            let fx = fx_lut[dx];
+            let inv_fx = 1.0 - fx;
+
+            let p00 = row0 + ox0;
+            let p10 = row0 + ox1;
+            let p01 = row1 + ox0;
+            let p11 = row1 + ox1;
+            let d = dst_row + dx * 4;
+
+            for c in 0..3 {
+                let top = src[p00 + c] as f32 * inv_fx + src[p10 + c] as f32 * fx;
+                let bot = src[p01 + c] as f32 * inv_fx + src[p11 + c] as f32 * fx;
+                out[d + c] = (top * inv_fy + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+            out[d + 3] = 255;
+        }
+    }
+
+    out
+}
+
+/// Estimates the dominant background color along the outer border using per-channel median.
+pub(crate) fn estimate_border_color(width: u32, height: u32, bgra: &[u8]) -> [u8; 4] {
+    let w = width as usize;
+    let h = height as usize;
+    let stride = w * 4;
+    let mut hist_b = [0u32; 256];
+    let mut hist_g = [0u32; 256];
+    let mut hist_r = [0u32; 256];
+    let mut count = 0u32;
+
+    let mut add_px = |offset: usize| {
+        hist_b[bgra[offset] as usize] += 1;
+        hist_g[bgra[offset + 1] as usize] += 1;
+        hist_r[bgra[offset + 2] as usize] += 1;
+        count += 1;
+    };
+
+    for x in 0..w {
+        add_px(x * 4);
+    }
+    if h > 1 {
+        let bottom = (h - 1) * stride;
+        for x in 0..w {
+            add_px(bottom + x * 4);
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        let row = y * stride;
+        add_px(row);
+        if w > 1 {
+            add_px(row + (w - 1) * 4);
+        }
+    }
+
+    let median = |hist: &[u32; 256]| -> u8 {
+        let target = count.div_ceil(2);
+        let mut acc = 0u32;
+        for (v, &c) in hist.iter().enumerate() {
+            acc += c;
+            if acc >= target {
+                return v as u8;
+            }
+        }
+        255
+    };
+
+    [median(&hist_b), median(&hist_g), median(&hist_r), 255]
+}
+
+/// Pass 1 preprocessing: alpha-composites over white, bilinearly upscales small images (3x for
+/// very small strips, 2x for medium-small images) or smoothly downscales oversized images, and adds
+/// adaptive border padding filled with the estimated border background color.
+pub(crate) fn prepare_pass1_bgra(
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    max_dim: u32,
+) -> Pass1Image {
+    let max_dim = max_dim.max(1);
+    let opaque = composite_alpha_over_white(bgra);
+    let border_color = estimate_border_color(width, height, &opaque);
+
+    let desired_pad = if max_dim >= 64 { 24u32 } else { 0u32 };
+    let max_content = max_dim.saturating_sub(desired_pad * 2).max(1);
+
+    let (scaled_w, scaled_h, upscale_factor) = if width > max_dim || height > max_dim {
+        let scale = (max_dim as f64 / width as f64).min(max_dim as f64 / height as f64);
+        (
+            ((width as f64 * scale).round() as u32).clamp(1, max_dim),
+            ((height as f64 * scale).round() as u32).clamp(1, max_dim),
+            1u32,
+        )
+    } else if height < 72 || width < 180 {
+        let scale = 3.0_f64
+            .min(max_content as f64 / width as f64)
+            .min(max_content as f64 / height as f64)
+            .max(1.0);
+        let sw = ((width as f64 * scale).round() as u32).clamp(1, max_dim);
+        let sh = ((height as f64 * scale).round() as u32).clamp(1, max_dim);
+        let factor = (scale.round() as u32).clamp(1, 3);
+        (sw, sh, factor)
+    } else if height < 360 || width < 900 {
+        let scale = 2.0_f64
+            .min(max_content as f64 / width as f64)
+            .min(max_content as f64 / height as f64)
+            .max(1.0);
+        let sw = ((width as f64 * scale).round() as u32).clamp(1, max_dim);
+        let sh = ((height as f64 * scale).round() as u32).clamp(1, max_dim);
+        let factor = (scale.round() as u32).clamp(1, 2);
+        (sw, sh, factor)
+    } else {
+        (width, height, 1u32)
+    };
+
+    let resampled = bilinear_resize_bgra(width, height, &opaque, scaled_w, scaled_h);
+
+    let pad_x = desired_pad.min(max_dim.saturating_sub(scaled_w) / 2);
+    let pad_y = desired_pad.min(max_dim.saturating_sub(scaled_h) / 2);
+    let out_w = scaled_w + pad_x * 2;
+    let out_h = scaled_h + pad_y * 2;
+
+    if pad_x == 0 && pad_y == 0 {
+        return Pass1Image {
+            width: out_w,
+            height: out_h,
+            pad_x: 0,
+            pad_y: 0,
+            upscale_factor,
+            bgra: resampled,
+        };
+    }
+
+    let mut padded = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+    for px in padded.as_chunks_mut::<4>().0.iter_mut() {
+        px.copy_from_slice(&border_color);
+    }
+
+    let src_stride = (scaled_w as usize) * 4;
+    let dst_stride = (out_w as usize) * 4;
+    let x_offset = (pad_x as usize) * 4;
+    for y in 0..scaled_h as usize {
+        let src_row = y * src_stride;
+        let dst_row = (y + pad_y as usize) * dst_stride + x_offset;
+        padded[dst_row..dst_row + src_stride]
+            .copy_from_slice(&resampled[src_row..src_row + src_stride]);
+    }
+
+    Pass1Image {
+        width: out_w,
+        height: out_h,
+        pad_x,
+        pad_y,
+        upscale_factor,
+        bgra: padded,
+    }
+}
+
+/// Converts a Pass 1 BGRA image to luminance (`0.299 R + 0.587 G + 0.114 B`), automatically
+/// inverting when the border background is dark (mean border luminance < 128.0) so text is always
+/// dark ink on a bright background.
+pub(crate) fn extract_inverted_luma(img: &Pass1Image) -> Vec<u8> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let mut luma = Vec::with_capacity(w * h);
+
+    for px in img.bgra.as_chunks::<4>().0.iter() {
+        let y = (0.114 * px[0] as f32 + 0.587 * px[1] as f32 + 0.299 * px[2] as f32)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        luma.push(y);
+    }
+
+    let mut border_sum = 0u64;
+    let mut border_count = 0u64;
+    for &v in luma.iter().take(w) {
+        border_sum += v as u64;
+        border_count += 1;
+    }
+    if h > 1 {
+        let bottom = (h - 1) * w;
+        for x in 0..w {
+            border_sum += luma[bottom + x] as u64;
+            border_count += 1;
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        border_sum += luma[y * w] as u64;
+        border_count += 1;
+        if w > 1 {
+            border_sum += luma[y * w + (w - 1)] as u64;
+            border_count += 1;
+        }
+    }
+
+    let mean_border = if border_count > 0 {
+        border_sum as f64 / border_count as f64
+    } else {
+        255.0
+    };
+
+    if mean_border < 128.0 {
+        for v in &mut luma {
+            *v = 255 - *v;
+        }
+    }
+
+    luma
+}
+
+/// Pass 2 preprocessing: robust 1%..99% percentile contrast stretching (computed over the unpadded
+/// content region via 256-bin histogram so colorful Emojis or isolated pixels do not collapse the
+/// dynamic range), gentle gamma darkening for faint strokes, and a 3×3 unsharp mask (`amount = 0.6`).
+pub(crate) fn prepare_pass2_contrast_bgra(img: &Pass1Image, luma: &[u8]) -> Vec<u8> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let x_start = (img.pad_x as usize).min(w.saturating_sub(1));
+    let x_end = w.saturating_sub(img.pad_x as usize).max(x_start + 1);
+    let y_start = (img.pad_y as usize).min(h.saturating_sub(1));
+    let y_end = h.saturating_sub(img.pad_y as usize).max(y_start + 1);
+
+    let mut hist = [0u32; 256];
+    let mut total = 0u32;
+    let mut min_v = 255u8;
+    let mut max_v = 0u8;
+    for y in y_start..y_end {
+        let row = y * w;
+        for x in x_start..x_end {
+            let v = luma[row + x];
+            hist[v as usize] += 1;
+            total += 1;
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+        }
+    }
+
+    // Uniform / near-uniform blank image: keep bright white to avoid amplifying sensor noise.
+    if max_v.saturating_sub(min_v) < 4 || total == 0 {
+        let mut out = vec![255u8; w * h * 4];
+        for px in out.as_chunks_mut::<4>().0.iter_mut() {
+            px[0] = 255;
+            px[1] = 255;
+            px[2] = 255;
+            px[3] = 255;
+        }
+        return out;
+    }
+
+    let low_target = ((total as f64) * 0.01).ceil().max(1.0) as u32;
+    let high_target = ((total as f64) * 0.99).ceil().max(1.0) as u32;
+
+    let mut acc = 0u32;
+    let mut p_low = min_v;
+    let mut p_high = max_v;
+    let mut found_low = false;
+    for (v, &c) in hist.iter().enumerate() {
+        acc += c;
+        if !found_low && acc >= low_target {
+            p_low = v as u8;
+            found_low = true;
+        }
+        if acc >= high_target {
+            p_high = v as u8;
+            break;
+        }
+    }
+
+    if p_high.saturating_sub(p_low) < 4 {
+        p_low = min_v;
+        p_high = max_v;
+    }
+
+    // Build 256-entry LUT combining percentile stretch and gentle gamma boost (1.6) for faint ink.
+    let range = (p_high - p_low) as f32;
+    let mut lut = [0.0f32; 256];
+    for (v, slot) in lut.iter_mut().enumerate() {
+        let norm = ((v as f32 - p_low as f32) / range).clamp(0.0, 1.0);
+        *slot = norm.powf(1.6) * 255.0;
+    }
+
+    let mut stretched = vec![0.0f32; w * h];
+    for (i, &v) in luma.iter().enumerate() {
+        stretched[i] = lut[v as usize];
+    }
+
+    // Subtle 3x3 Gaussian unsharp mask (amount = 0.6) to crisp thin anti-aliased strokes.
+    const AMOUNT: f32 = 0.6;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let ym1 = y.saturating_sub(1) * w;
+        let y0 = y * w;
+        let yp1 = (y + 1).min(h - 1) * w;
+        for x in 0..w {
+            let xm1 = x.saturating_sub(1);
+            let xp1 = (x + 1).min(w - 1);
+
+            let blur = (stretched[ym1 + xm1]
+                + 2.0 * stretched[ym1 + x]
+                + stretched[ym1 + xp1]
+                + 2.0 * stretched[y0 + xm1]
+                + 4.0 * stretched[y0 + x]
+                + 2.0 * stretched[y0 + xp1]
+                + stretched[yp1 + xm1]
+                + 2.0 * stretched[yp1 + x]
+                + stretched[yp1 + xp1])
+                * (1.0 / 16.0);
+
+            let center = stretched[y0 + x];
+            let sharp = (center + AMOUNT * (center - blur))
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let d = (y0 + x) * 4;
+            out[d] = sharp;
+            out[d + 1] = sharp;
+            out[d + 2] = sharp;
+            out[d + 3] = 255;
+        }
+    }
+
+    out
+}
+
+/// Pass 3 preprocessing: anti-Emoji O(W*H) local adaptive binarization using a summed-area table.
+/// Marks a pixel as dark ink (`0`) when `luma + delta < local_mean` (`delta = 5`), otherwise white
+/// (`255`), making faint gray text completely immune to nearby vivid colorful Emojis.
+pub(crate) fn prepare_pass3_adaptive_bgra(img: &Pass1Image, luma: &[u8]) -> Vec<u8> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let sat_w = w + 1;
+
+    // Build summed-area table (integral image) in O(W*H).
+    let mut sat = vec![0u64; sat_w * (h + 1)];
+    for y in 0..h {
+        let mut row_sum = 0u64;
+        let src_row = y * w;
+        let prev_sat_row = y * sat_w;
+        let cur_sat_row = (y + 1) * sat_w;
+        for x in 0..w {
+            row_sum += luma[src_row + x] as u64;
+            sat[cur_sat_row + x + 1] = sat[prev_sat_row + x + 1] + row_sum;
+        }
+    }
+
+    // Window radius 9..=15px scaled with upscale factor (19x19 at 1x, 25x25 at 2x, 31x31 at 3x).
+    let radius = match img.upscale_factor {
+        0 | 1 => 9usize,
+        2 => 12usize,
+        _ => 15usize,
+    };
+    const DELTA: u64 = 5;
+
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let y0 = y.saturating_sub(radius);
+        let y1 = (y + radius + 1).min(h);
+        let row_y0 = y0 * sat_w;
+        let row_y1 = y1 * sat_w;
+        let src_row = y * w;
+
+        for x in 0..w {
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius + 1).min(w);
+            let area = ((x1 - x0) * (y1 - y0)) as u64;
+            let sum = sat[row_y1 + x1] + sat[row_y0 + x0] - sat[row_y0 + x1] - sat[row_y1 + x0];
+
+            let v = luma[src_row + x] as u64;
+            let bin = if (v + DELTA) * area < sum { 0u8 } else { 255u8 };
+            let d = (src_row + x) * 4;
+            out[d] = bin;
+            out[d + 1] = bin;
+            out[d + 2] = bin;
+            out[d + 3] = 255;
+        }
+    }
+
+    out
+}
+
 /// Composites any transparent BGRA pixels over an opaque white background (valid for
-/// `BitmapAlphaMode::Premultiplied` and ideal for OCR contrast) and scales the image down if
-/// either dimension exceeds `max_dim`.
+/// `BitmapAlphaMode::Premultiplied` and ideal for OCR contrast) and scales the image down smoothly
+/// with bilinear interpolation if either dimension exceeds `max_dim`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prepare_ocr_bgra(
     width: u32,
     height: u32,
@@ -176,65 +670,18 @@ pub(crate) fn prepare_ocr_bgra(
     max_dim: u32,
 ) -> (u32, u32, Vec<u8>) {
     let max_dim = max_dim.max(1);
-    let (dst_w, dst_h) = if width > max_dim || height > max_dim {
-        let scale_w = max_dim as f64 / width as f64;
-        let scale_h = max_dim as f64 / height as f64;
-        let scale = scale_w.min(scale_h);
-        (
-            ((width as f64 * scale).round() as u32).clamp(1, max_dim),
-            ((height as f64 * scale).round() as u32).clamp(1, max_dim),
-        )
-    } else {
-        (width, height)
-    };
-
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    let src_stride = (width as usize) * 4;
-    let dst_stride = (dst_w as usize) * 4;
-
-    if dst_w == width && dst_h == height {
-        for (src_px, dst_px) in bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(out.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let a = src_px[3] as u16;
-            if a == 255 {
-                dst_px.copy_from_slice(src_px);
-            } else {
-                let inv = 255 - a;
-                dst_px[0] = ((src_px[0] as u16 * a + 255 * inv + 127) / 255) as u8;
-                dst_px[1] = ((src_px[1] as u16 * a + 255 * inv + 127) / 255) as u8;
-                dst_px[2] = ((src_px[2] as u16 * a + 255 * inv + 127) / 255) as u8;
-                dst_px[3] = 255;
-            }
-        }
-        return (dst_w, dst_h, out);
+    let opaque = composite_alpha_over_white(bgra);
+    if width <= max_dim && height <= max_dim {
+        return (width, height, opaque);
     }
 
-    for y in 0..dst_h as usize {
-        let src_y = ((y as u64 * height as u64) / dst_h as u64).min(height as u64 - 1) as usize;
-        let src_row = src_y * src_stride;
-        let dst_row = y * dst_stride;
-        for x in 0..dst_w as usize {
-            let src_x = ((x as u64 * width as u64) / dst_w as u64).min(width as u64 - 1) as usize;
-            let s = src_row + src_x * 4;
-            let d = dst_row + x * 4;
-            let a = bgra[s + 3] as u16;
-            if a == 255 {
-                out[d..d + 4].copy_from_slice(&bgra[s..s + 4]);
-            } else {
-                let inv = 255 - a;
-                out[d] = ((bgra[s] as u16 * a + 255 * inv + 127) / 255) as u8;
-                out[d + 1] = ((bgra[s + 1] as u16 * a + 255 * inv + 127) / 255) as u8;
-                out[d + 2] = ((bgra[s + 2] as u16 * a + 255 * inv + 127) / 255) as u8;
-                out[d + 3] = 255;
-            }
-        }
-    }
-
-    (dst_w, dst_h, out)
+    let scale_w = max_dim as f64 / width as f64;
+    let scale_h = max_dim as f64 / height as f64;
+    let scale = scale_w.min(scale_h);
+    let dst_w = ((width as f64 * scale).round() as u32).clamp(1, max_dim);
+    let dst_h = ((height as f64 * scale).round() as u32).clamp(1, max_dim);
+    let resized = bilinear_resize_bgra(width, height, &opaque, dst_w, dst_h);
+    (dst_w, dst_h, resized)
 }
 
 /// Returns `true` if `c` is a CJK ideograph, Japanese kana, or Korean Hangul character.
@@ -415,6 +862,271 @@ mod tests {
         match recognize_image(&blank, "auto") {
             Ok(text) => assert!(text.trim().is_empty()),
             Err(msg) => assert!(!msg.is_empty()),
+        }
+    }
+
+    #[test]
+    fn pass1_upscales_small_images_pads_border_and_interpolates_smoothly() {
+        // 40x20 narrow strip -> 3x upscale (120x60) + 24px border padding -> 168x108.
+        let mut small = vec![0u8; 40 * 20 * 4];
+        for y in 0..20usize {
+            for x in 0..40usize {
+                let d = (y * 40 + x) * 4;
+                // Dark border, bright right half interior to verify bilinear transition.
+                let v = if x < 20 || x == 39 || y == 0 || y == 19 {
+                    32u8
+                } else {
+                    240u8
+                };
+                small[d] = v;
+                small[d + 1] = v;
+                small[d + 2] = v;
+                small[d + 3] = 255;
+            }
+        }
+        let p1 = prepare_pass1_bgra(40, 20, &small, 2600);
+        assert_eq!((p1.width, p1.height), (168, 108));
+        assert_eq!((p1.pad_x, p1.pad_y), (24, 24));
+        assert_eq!(p1.upscale_factor, 3);
+        // Padded corner should match estimated dark border color [32, 32, 32, 255].
+        assert_eq!(&p1.bgra[0..4], &[32, 32, 32, 255]);
+
+        // Verify bilinear smoothness across the vertical step edge (intermediate values exist).
+        let mid_y = (p1.height / 2) as usize;
+        let row_start = mid_y * (p1.width as usize) * 4;
+        let mut has_intermediate = false;
+        for x in (p1.pad_x as usize)..(p1.width - p1.pad_x) as usize {
+            let v = p1.bgra[row_start + x * 4];
+            if v > 40 && v < 230 {
+                has_intermediate = true;
+                break;
+            }
+        }
+        assert!(
+            has_intermediate,
+            "expected bilinear upscaling to produce smooth intermediate transition values"
+        );
+
+        // 300x100 medium-small image -> 2x upscale (600x200) + 24px pad -> 648x248.
+        let med = vec![255u8; 300 * 100 * 4];
+        let p1_med = prepare_pass1_bgra(300, 100, &med, 2600);
+        assert_eq!((p1_med.width, p1_med.height), (648, 248));
+        assert_eq!(p1_med.upscale_factor, 2);
+    }
+
+    #[test]
+    fn pass2_inverts_dark_background_and_stretches_faint_gray_text() {
+        // 80x30 dark background (#202020) with faint gray horizontal stroke (#484848).
+        let w = 80usize;
+        let h = 30usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let d = (y * w + x) * 4;
+                let is_stroke = (12..=17).contains(&y) && (15..=65).contains(&x);
+                let v = if is_stroke { 0x48u8 } else { 0x20u8 };
+                bgra[d] = v;
+                bgra[d + 1] = v;
+                bgra[d + 2] = v;
+                bgra[d + 3] = 255;
+            }
+        }
+
+        let p1 = prepare_pass1_bgra(w as u32, h as u32, &bgra, 2600);
+        let luma = extract_inverted_luma(&p1);
+        // Dark background should be inverted to bright (> 200).
+        assert!(luma[0] > 200, "expected inverted dark border to be bright");
+
+        let p2 = prepare_pass2_contrast_bgra(&p1, &luma);
+        let pw = p1.width as usize;
+        let ph = p1.height as usize;
+
+        // Background pixel in corner should be near pure white.
+        let bg_v = p2[0];
+        assert!(bg_v >= 250, "expected white background, got {bg_v}");
+
+        // Center pixel (inside the faint gray stroke) should be stretched to dark ink.
+        let center_idx = ((ph / 2) * pw + (pw / 2)) * 4;
+        let stroke_v = p2[center_idx];
+        assert!(
+            stroke_v <= 30,
+            "expected faint dark-mode stroke to become dark ink, got {stroke_v}"
+        );
+    }
+
+    #[test]
+    fn pass3_adaptive_binarization_extracts_faint_text_next_to_colorful_emoji() {
+        // 120x32 white background with a vivid colorful Emoji block on the left and very faint
+        // #C8C8C8 gray text stroke on the right.
+        let w = 120usize;
+        let h = 32usize;
+        let mut bgra = vec![255u8; w * h * 4];
+
+        // Vivid Emoji block: x in 8..26, y in 7..25 (saturated orange-red + dark outline).
+        for y in 7..25 {
+            for x in 8..26 {
+                let d = (y * w + x) * 4;
+                let is_outline = x == 8 || x == 25 || y == 7 || y == 24;
+                if is_outline {
+                    bgra[d] = 20;
+                    bgra[d + 1] = 20;
+                    bgra[d + 2] = 20;
+                } else {
+                    bgra[d] = 10; // B
+                    bgra[d + 1] = 140; // G
+                    bgra[d + 2] = 250; // R
+                }
+                bgra[d + 3] = 255;
+            }
+        }
+
+        // Faint #C8C8C8 (200) vertical stroke at x in 78..80, y in 8..24.
+        for y in 8..24 {
+            for x in 78..80 {
+                let d = (y * w + x) * 4;
+                bgra[d] = 0xC8;
+                bgra[d + 1] = 0xC8;
+                bgra[d + 2] = 0xC8;
+                bgra[d + 3] = 255;
+            }
+        }
+
+        let p1 = prepare_pass1_bgra(w as u32, h as u32, &bgra, 2600);
+        let luma = extract_inverted_luma(&p1);
+        let p3 = prepare_pass3_adaptive_bgra(&p1, &luma);
+
+        let pw = p1.width as usize;
+        // Sample the upscaled faint stroke center: x = pad_x + 79*3, y = pad_y + 16*3.
+        let sx = (p1.pad_x as usize) + 79 * (p1.upscale_factor as usize);
+        let sy = (p1.pad_y as usize) + 16 * (p1.upscale_factor as usize);
+        let stroke_val = p3[(sy * pw + sx) * 4];
+        assert_eq!(
+            stroke_val, 0,
+            "expected faint #C8C8C8 stroke next to vivid emoji to binarize to black ink (0)"
+        );
+
+        // Sample clean white background away from stroke: x = pad_x + 100*3, y = sy.
+        let bx = (p1.pad_x as usize) + 100 * (p1.upscale_factor as usize);
+        let bg_val = p3[(sy * pw + bx) * 4];
+        assert_eq!(
+            bg_val, 255,
+            "expected white background to remain white (255)"
+        );
+    }
+
+    #[test]
+    fn recognize_image_live_small_faint_gray_text_via_gdi() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{COLORREF, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+            GdiFlush, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+            DIB_RGB_COLORS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL,
+            OUT_DEFAULT_PRECIS, TRANSPARENT,
+        };
+
+        let w_px: i32 = 160;
+        let h_px: i32 = 32;
+        let mut bgra = vec![255u8; (w_px * h_px * 4) as usize];
+
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            assert!(!hdc.is_invalid());
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w_px,
+                    biHeight: -h_px, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection failed");
+            assert!(!bits.is_null());
+
+            let old_bmp = SelectObject(hdc, hbmp);
+
+            // Fill background with pure white #FFFFFF.
+            let slice = std::slice::from_raw_parts_mut(bits as *mut u8, (w_px * h_px * 4) as usize);
+            slice.fill(255);
+
+            // Small 14px Segoe UI font in faint gray #B0B0B0.
+            let hfont = CreateFontW(
+                -14,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as u32,
+                OUT_DEFAULT_PRECIS.0 as u32,
+                CLIP_DEFAULT_PRECIS.0 as u32,
+                ANTIALIASED_QUALITY.0 as u32,
+                DEFAULT_PITCH.0 as u32 | FF_SWISS.0 as u32,
+                w!("Segoe UI"),
+            );
+            let old_font = SelectObject(hdc, hfont);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(0x00B0_B0B0));
+
+            let mut text_utf16: Vec<u16> = "Hello 2026".encode_utf16().collect();
+            let mut rect = RECT {
+                left: 8,
+                top: 0,
+                right: w_px - 8,
+                bottom: h_px,
+            };
+            DrawTextW(
+                hdc,
+                &mut text_utf16,
+                &mut rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = GdiFlush();
+
+            bgra.copy_from_slice(slice);
+            // GDI DrawTextW zeroes the alpha byte of drawn pixels; restore opaque alpha.
+            for px in bgra.as_chunks_mut::<4>().0.iter_mut() {
+                px[3] = 255;
+            }
+
+            SelectObject(hdc, old_font);
+            SelectObject(hdc, old_bmp);
+            let _ = DeleteObject(hfont);
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(hdc);
+        }
+
+        let img = CapturedImage {
+            origin_x: 0,
+            origin_y: 0,
+            width: w_px as u32,
+            height: h_px as u32,
+            bgra,
+        };
+
+        match recognize_image(&img, "en-US") {
+            Ok(recognized) => {
+                let upper = recognized.to_ascii_uppercase();
+                assert!(
+                    upper.contains("HELLO") && upper.contains("2026"),
+                    "expected OCR to recognize small faint #B0B0B0 text 'Hello 2026', got: {recognized:?}"
+                );
+            }
+            Err(msg) => {
+                // Gracefully accept environments without installed Windows OCR language packs.
+                assert!(!msg.is_empty());
+            }
         }
     }
 }

@@ -19,8 +19,45 @@ use crate::config::AppConfig;
 
 /// Maximum response payload accepted from translation APIs (4 MiB).
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// Network timeout for DNS resolve, TCP connect, send, and receive (10 seconds).
-const HTTP_TIMEOUT_MS: i32 = 10_000;
+/// Crisp timeouts for public free translation endpoints so blocked/blackholed hosts fail fast.
+const PUBLIC_RESOLVE_TIMEOUT_MS: i32 = 3_000;
+const PUBLIC_CONNECT_TIMEOUT_MS: i32 = 3_500;
+const PUBLIC_SEND_TIMEOUT_MS: i32 = 8_000;
+const PUBLIC_RECEIVE_TIMEOUT_MS: i32 = 8_000;
+/// Longer receive timeout for user-configured LLM (OpenAI-compatible) endpoints.
+const OPENAI_RECEIVE_TIMEOUT_MS: i32 = 20_000;
+
+/// Safe per-request UTF-8 byte limits for chunked translation.
+const GOOGLE_CHUNK_MAX_BYTES: usize = 3_500;
+const MYMEMORY_CHUNK_MAX_BYTES: usize = 420;
+const LINGVA_CHUNK_MAX_BYTES: usize = 420;
+
+/// Standard desktop browser User-Agent to avoid 403/429 rejections on public translation endpoints.
+const BROWSER_USER_AGENT: PCWSTR = w!(
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+);
+
+#[derive(Debug, Clone, Copy)]
+struct HttpTimeouts {
+    resolve_ms: i32,
+    connect_ms: i32,
+    send_ms: i32,
+    receive_ms: i32,
+}
+
+const PUBLIC_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve_ms: PUBLIC_RESOLVE_TIMEOUT_MS,
+    connect_ms: PUBLIC_CONNECT_TIMEOUT_MS,
+    send_ms: PUBLIC_SEND_TIMEOUT_MS,
+    receive_ms: PUBLIC_RECEIVE_TIMEOUT_MS,
+};
+
+const OPENAI_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+    resolve_ms: PUBLIC_RESOLVE_TIMEOUT_MS,
+    connect_ms: 5_000,
+    send_ms: PUBLIC_SEND_TIMEOUT_MS,
+    receive_ms: OPENAI_RECEIVE_TIMEOUT_MS,
+};
 
 /// Successful translation output returned by [`translate_text`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +201,8 @@ fn parse_url(url: &str) -> Result<ParsedUrl, String> {
         return Err(format!("不支持的 URL 协议: {trimmed}"));
     };
 
-    let (authority, path_and_query) = match rest.find('/') {
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'?' => (&rest[..idx], format!("/{}", &rest[idx..])),
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/".to_string()),
     };
@@ -213,17 +251,34 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn format_winhttp_error(action: &str, err: &windows::core::Error) -> String {
+    let code = err.code().0 as u32;
+    let hint = match code {
+        0x8007_2EE2 => "连接或响应超时",
+        0x8007_2EE7 => "域名解析失败",
+        0x8007_2EFD => "无法连接到服务器",
+        0x8007_2F7D | 0x8007_2F8F => "TLS 安全连接失败",
+        _ => "",
+    };
+    if hint.is_empty() {
+        format!("{action}: {err}")
+    } else {
+        format!("{action}（{hint}）")
+    }
+}
+
 fn http_request(
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
+    timeouts: HttpTimeouts,
 ) -> Result<(u32, Vec<u8>), String> {
     let parsed = parse_url(url)?;
 
     let session_raw = unsafe {
         let h = WinHttpOpen(
-            w!("HG-Jietu/1.2"),
+            BROWSER_USER_AGENT,
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -231,7 +286,7 @@ fn http_request(
         );
         if h.is_null() {
             WinHttpOpen(
-                w!("HG-Jietu/1.2"),
+                BROWSER_USER_AGENT,
                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -247,10 +302,10 @@ fn http_request(
     unsafe {
         let _ = WinHttpSetTimeouts(
             session.raw(),
-            HTTP_TIMEOUT_MS,
-            HTTP_TIMEOUT_MS,
-            HTTP_TIMEOUT_MS,
-            HTTP_TIMEOUT_MS,
+            timeouts.resolve_ms,
+            timeouts.connect_ms,
+            timeouts.send_ms,
+            timeouts.receive_ms,
         );
     }
 
@@ -291,20 +346,23 @@ fn http_request(
                 &header_utf16,
                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
             )
-            .map_err(|e| format!("设置 HTTP 请求头 {k} 失败: {e}"))?;
+            .map_err(|e| format_winhttp_error(&format!("设置 HTTP 请求头 {k} 失败"), &e))?;
         }
     }
 
     let (opt_ptr, opt_len) = match body {
-        Some(bytes) if !bytes.is_empty() => (Some(bytes.as_ptr() as *const c_void), bytes.len() as u32),
+        Some(bytes) if !bytes.is_empty() => (
+            Some(bytes.as_ptr() as *const c_void),
+            u32::try_from(bytes.len()).map_err(|_| "翻译请求体过大".to_string())?,
+        ),
         _ => (None, 0u32),
     };
 
     unsafe {
         WinHttpSendRequest(request.raw(), None, opt_ptr, opt_len, opt_len, 0)
-            .map_err(|e| format!("发送 HTTP 请求失败: {e}"))?;
+            .map_err(|e| format_winhttp_error("发送 HTTP 请求失败", &e))?;
         WinHttpReceiveResponse(request.raw(), std::ptr::null_mut())
-            .map_err(|e| format!("接收 HTTP 响应超时或失败: {e}"))?;
+            .map_err(|e| format_winhttp_error("接收 HTTP 响应失败", &e))?;
     }
 
     let mut status_code: u32 = 0;
@@ -318,7 +376,7 @@ fn http_request(
             &mut status_len,
             std::ptr::null_mut(),
         )
-        .map_err(|e| format!("读取 HTTP 状态码失败: {e}"))?;
+        .map_err(|e| format_winhttp_error("读取 HTTP 状态码失败", &e))?;
     }
 
     let mut response_bytes = Vec::new();
@@ -326,7 +384,7 @@ fn http_request(
         let mut available: u32 = 0;
         unsafe {
             WinHttpQueryDataAvailable(request.raw(), &mut available)
-                .map_err(|e| format!("查询 HTTP 响应数据失败: {e}"))?;
+                .map_err(|e| format_winhttp_error("查询 HTTP 响应数据失败", &e))?;
         }
         if available == 0 {
             break;
@@ -344,7 +402,7 @@ fn http_request(
                 to_read as u32,
                 &mut bytes_read,
             )
-            .map_err(|e| format!("读取 HTTP 响应体失败: {e}"))?;
+            .map_err(|e| format_winhttp_error("读取 HTTP 响应体失败", &e))?;
         }
         if bytes_read == 0 {
             break;
@@ -353,6 +411,118 @@ fn http_request(
     }
 
     Ok((status_code, response_bytes))
+}
+
+/// Finds the largest UTF-8 char boundary `<= max_bytes` within `s`, preferring sentence-ending
+/// punctuation or whitespace so long single-line OCR output splits cleanly.
+fn find_split_point(s: &str, max_bytes: usize) -> usize {
+    if s.len() <= max_bytes {
+        return s.len();
+    }
+    let mut hard_limit = max_bytes;
+    while hard_limit > 0 && !s.is_char_boundary(hard_limit) {
+        hard_limit -= 1;
+    }
+    if hard_limit == 0 {
+        return s.chars().next().map_or(0, char::len_utf8);
+    }
+
+    let prefix = &s[..hard_limit];
+    let min_preferred = hard_limit / 3;
+
+    // 1. Prefer sentence-ending punctuation.
+    let mut best_sentence = None;
+    for (idx, ch) in prefix.char_indices() {
+        let end = idx + ch.len_utf8();
+        if end >= min_preferred && matches!(ch, '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';') {
+            best_sentence = Some(end);
+        }
+    }
+    if let Some(pos) = best_sentence {
+        return pos;
+    }
+
+    // 2. Otherwise prefer comma or whitespace.
+    let mut best_soft = None;
+    for (idx, ch) in prefix.char_indices() {
+        let end = idx + ch.len_utf8();
+        if end >= min_preferred && (ch.is_whitespace() || matches!(ch, '，' | '、' | ',')) {
+            best_soft = Some(end);
+        }
+    }
+    if let Some(pos) = best_soft {
+        return pos;
+    }
+
+    // 3. Fallback to UTF-8 char boundary.
+    hard_limit
+}
+
+fn split_text_chunks_with_sep(text: &str, max_bytes: usize) -> Vec<(&'static str, String)> {
+    let limit = max_bytes.max(16);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.len() <= limit {
+        return vec![("", normalized)];
+    }
+
+    let mut chunks: Vec<(&'static str, String)> = Vec::new();
+    let mut current = String::new();
+    let mut current_sep: &'static str = "";
+
+    let push_long_line = |line: &str, first_sep: &'static str, out: &mut Vec<(&'static str, String)>| {
+        let mut rest = line;
+        let mut sep = first_sep;
+        while !rest.is_empty() {
+            let cut = find_split_point(rest, limit);
+            let piece = &rest[..cut];
+            out.push((sep, piece.to_string()));
+            rest = &rest[cut..];
+            sep = "";
+        }
+    };
+
+    for (line_idx, line) in normalized.split('\n').enumerate() {
+        let sep_for_line = if line_idx == 0 { "" } else { "\n" };
+
+        if current.is_empty() {
+            if line.len() <= limit {
+                current_sep = sep_for_line;
+                current.push_str(line);
+            } else {
+                push_long_line(line, sep_for_line, &mut chunks);
+            }
+            continue;
+        }
+
+        // Check if we can append `\n` + `line` into the current chunk.
+        if current.len() + 1 + line.len() <= limit {
+            current.push('\n');
+            current.push_str(line);
+        } else {
+            chunks.push((current_sep, std::mem::take(&mut current)));
+            if line.len() <= limit {
+                current_sep = "\n";
+                current.push_str(line);
+            } else {
+                push_long_line(line, "\n", &mut chunks);
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        chunks.push((current_sep, current));
+    }
+
+    chunks
+}
+
+/// Splits `text` into UTF-8 safe chunks each at most `max_bytes` bytes (for multi-line / long OCR text),
+/// preserving line and sentence boundaries whenever possible.
+pub fn split_text_chunks(text: &str, max_bytes: usize) -> Vec<String> {
+    split_text_chunks_with_sep(text, max_bytes)
+        .into_iter()
+        .map(|(_, chunk)| chunk)
+        .collect()
 }
 
 /// Parses the nested JSON array returned by Google Translate's `translate_a/single` endpoint.
@@ -393,6 +563,89 @@ pub fn parse_google_response(body: &str, target_lang: &str) -> Result<Translatio
     })
 }
 
+/// Parses the JSON array returned by Google's `clients5.google.com/translate_a/t` endpoint.
+/// Supports both `[["translated", "detected_lang"]]` (when `sl=auto`) and `["translated"]`.
+pub fn parse_google_clients5_response(
+    body: &str,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("解析 Google(clients5) 响应失败: {e}"))?;
+    let arr = root
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "Google(clients5) 响应格式无效".to_string())?;
+
+    let mut translated = String::new();
+    let mut source_lang: Option<String> = None;
+
+    for item in arr {
+        if let Some(pair) = item.as_array() {
+            if let Some(piece) = pair.first().and_then(|v| v.as_str()) {
+                translated.push_str(piece);
+            }
+            if source_lang.is_none() {
+                source_lang = pair
+                    .get(1)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        } else if let Some(piece) = item.as_str() {
+            translated.push_str(piece);
+        }
+    }
+
+    let translated = translated.trim().to_string();
+    if translated.is_empty() {
+        return Err("Google(clients5) 返回空译文".to_string());
+    }
+
+    Ok(TranslationResult {
+        source_lang: source_lang.unwrap_or_else(|| "auto".to_string()),
+        target_lang: target_lang.to_string(),
+        translated_text: translated,
+        engine: "Google".to_string(),
+    })
+}
+
+/// Parses the JSON array returned by Microsoft Edge / Cognitive Translator v3 API.
+pub fn parse_edge_response(body: &str, target_lang: &str) -> Result<TranslationResult, String> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("解析 Edge 翻译响应失败: {e}"))?;
+    let first = root
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| "Edge 翻译响应缺少结果项".to_string())?;
+
+    let translated = first
+        .get("translations")
+        .and_then(|t| t.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Edge 翻译响应缺少 translations[0].text".to_string())?;
+
+    let source_lang = first
+        .get("detectedLanguage")
+        .and_then(|d| d.get("language"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_string();
+
+    Ok(TranslationResult {
+        source_lang,
+        target_lang: target_lang.to_string(),
+        translated_text: translated.to_string(),
+        engine: "Microsoft Edge".to_string(),
+    })
+}
+
 /// Parses the JSON object returned by MyMemory's `/get` translation endpoint.
 pub fn parse_mymemory_response(
     body: &str,
@@ -425,7 +678,10 @@ pub fn parse_mymemory_response(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "MyMemory 响应缺少 translatedText".to_string())?;
 
-    if translated.starts_with("MYMEMORY WARNING:") || translated.starts_with("QUERY LENGTH LIMIT") {
+    if translated.starts_with("MYMEMORY WARNING:")
+        || translated.starts_with("QUERY LENGTH LIMIT")
+        || translated.starts_with("PLEASE SELECT TWO DISTINCT")
+    {
         return Err(format!("MyMemory 限制提示: {translated}"));
     }
 
@@ -554,20 +810,98 @@ fn translate_via_openai(
     }
     let header_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
-    let (status, bytes) = http_request("POST", &endpoint, &header_refs, Some(&body_bytes))?;
+    let (status, bytes) = http_request(
+        "POST",
+        &endpoint,
+        &header_refs,
+        Some(&body_bytes),
+        OPENAI_TIMEOUTS,
+    )?;
     let body_str = String::from_utf8_lossy(&bytes);
     if !(200..300).contains(&status) {
+        if let Ok(root) = serde_json::from_str::<Value>(&body_str) {
+            if let Some(msg) = root
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Err(format!("自定义翻译接口返回 HTTP {status}: {msg}"));
+            }
+        }
         return Err(format!("自定义翻译接口返回 HTTP {status}"));
     }
     parse_openai_response(&body_str, target_lang)
 }
 
-fn translate_via_google(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
-    let encoded = url_encode(text);
+fn translate_chunked<F>(
+    text: &str,
+    max_bytes: usize,
+    mut translate_one: F,
+) -> Result<TranslationResult, String>
+where
+    F: FnMut(&str) -> Result<TranslationResult, String>,
+{
+    let chunks = split_text_chunks_with_sep(text, max_bytes);
+    if chunks.len() == 1 {
+        return translate_one(&chunks[0].1);
+    }
+
+    let mut combined = String::with_capacity(text.len());
+    let mut source_lang: Option<String> = None;
+    let mut target_lang = String::new();
+    let mut engine = String::new();
+
+    for (sep, chunk) in chunks {
+        if chunk.trim().is_empty() {
+            combined.push_str(sep);
+            continue;
+        }
+        let res = translate_one(&chunk)?;
+        if source_lang.is_none() && res.source_lang != "auto" {
+            source_lang = Some(res.source_lang);
+        }
+        if target_lang.is_empty() {
+            target_lang = res.target_lang;
+        }
+        if engine.is_empty() {
+            engine = res.engine;
+        }
+        combined.push_str(sep);
+        combined.push_str(&res.translated_text);
+    }
+
+    let final_text = combined.trim().to_string();
+    if final_text.is_empty() {
+        return Err("翻译接口返回空译文".to_string());
+    }
+
+    Ok(TranslationResult {
+        source_lang: source_lang.unwrap_or_else(|| "auto".to_string()),
+        target_lang,
+        translated_text: final_text,
+        engine,
+    })
+}
+
+fn translate_via_google_single_chunk(
+    text: &str,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
     let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={target_lang}&dt=t&q={encoded}"
+        "https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl={target_lang}&dt=t"
     );
-    let (status, bytes) = http_request("GET", &url, &[("Accept", "application/json")], None)?;
+    let form_body = format!("q={}", url_encode(text));
+    let (status, bytes) = http_request(
+        "POST",
+        &url,
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded; charset=utf-8"),
+            ("Accept", "application/json"),
+        ],
+        Some(form_body.as_bytes()),
+        PUBLIC_TIMEOUTS,
+    )?;
     if !(200..300).contains(&status) {
         return Err(format!("Google 返回 HTTP {status}"));
     }
@@ -575,12 +909,61 @@ fn translate_via_google(text: &str, target_lang: &str) -> Result<TranslationResu
     parse_google_response(&body_str, target_lang)
 }
 
-fn translate_via_mymemory(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
-    let src = infer_source_lang(text, target_lang);
+fn translate_via_google(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
+    translate_chunked(text, GOOGLE_CHUNK_MAX_BYTES, |chunk| {
+        translate_via_google_single_chunk(chunk, target_lang)
+    })
+}
+
+fn translate_via_google_clients5_chunk(
+    text: &str,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
+    let url = format!(
+        "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={target_lang}"
+    );
+    let form_body = format!("q={}", url_encode(text));
+    let (status, bytes) = http_request(
+        "POST",
+        &url,
+        &[
+            ("Content-Type", "application/x-www-form-urlencoded; charset=utf-8"),
+            ("Accept", "application/json"),
+        ],
+        Some(form_body.as_bytes()),
+        PUBLIC_TIMEOUTS,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Google(clients5) 返回 HTTP {status}"));
+    }
+    let body_str = String::from_utf8_lossy(&bytes);
+    parse_google_clients5_response(&body_str, target_lang)
+}
+
+fn translate_via_google_clients5(
+    text: &str,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
+    translate_chunked(text, GOOGLE_CHUNK_MAX_BYTES, |chunk| {
+        translate_via_google_clients5_chunk(chunk, target_lang)
+    })
+}
+
+fn translate_via_mymemory_chunk(
+    text: &str,
+    src: &str,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
     let encoded = url_encode(text);
     let pair = url_encode(&format!("{src}|{target_lang}"));
     let url = format!("https://api.mymemory.translated.net/get?q={encoded}&langpair={pair}");
-    let (status, bytes) = http_request("GET", &url, &[("Accept", "application/json")], None)?;
+    let (status, bytes) = http_request(
+        "GET",
+        &url,
+        &[("Accept", "application/json")],
+        None,
+        PUBLIC_TIMEOUTS,
+    )?;
     if !(200..300).contains(&status) {
         return Err(format!("MyMemory 返回 HTTP {status}"));
     }
@@ -588,7 +971,14 @@ fn translate_via_mymemory(text: &str, target_lang: &str) -> Result<TranslationRe
     parse_mymemory_response(&body_str, src, target_lang)
 }
 
-fn translate_via_lingva(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
+fn translate_via_mymemory(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
+    let src = infer_source_lang(text, target_lang);
+    translate_chunked(text, MYMEMORY_CHUNK_MAX_BYTES, |chunk| {
+        translate_via_mymemory_chunk(chunk, src, target_lang)
+    })
+}
+
+fn translate_via_lingva_chunk(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
     let lingva_target = if target_lang.eq_ignore_ascii_case("zh-CN") {
         "zh"
     } else {
@@ -596,7 +986,13 @@ fn translate_via_lingva(text: &str, target_lang: &str) -> Result<TranslationResu
     };
     let encoded = url_encode(text);
     let url = format!("https://lingva.ml/api/v1/auto/{lingva_target}/{encoded}");
-    let (status, bytes) = http_request("GET", &url, &[("Accept", "application/json")], None)?;
+    let (status, bytes) = http_request(
+        "GET",
+        &url,
+        &[("Accept", "application/json")],
+        None,
+        PUBLIC_TIMEOUTS,
+    )?;
     if !(200..300).contains(&status) {
         return Err(format!("Lingva 返回 HTTP {status}"));
     }
@@ -604,8 +1000,15 @@ fn translate_via_lingva(text: &str, target_lang: &str) -> Result<TranslationResu
     parse_lingva_response(&body_str, target_lang)
 }
 
+fn translate_via_lingva(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
+    translate_chunked(text, LINGVA_CHUNK_MAX_BYTES, |chunk| {
+        translate_via_lingva_chunk(chunk, target_lang)
+    })
+}
+
 /// Translates `text` using either the user-configured OpenAI-compatible API or the zero-config
-/// public fallback chain (`Google -> MyMemory -> Lingva`) over native Windows WinHTTP.
+/// public fallback chain (`Google POST -> MyMemory chunked -> Google clients5 POST -> Lingva`)
+/// over native Windows WinHTTP.
 pub fn translate_text(
     text: &str,
     config: &AppConfig,
@@ -638,9 +1041,16 @@ pub fn translate_text(
         Err(e) => errors.push(format!("Google: {e}")),
     }
 
+    // Try MyMemory next so users in China without proxy get immediate fallback after a single
+    // fast-fail connect timeout instead of waiting on a second Google host.
     match translate_via_mymemory(trimmed, target_lang) {
         Ok(res) => return Ok(res),
         Err(e) => errors.push(format!("MyMemory: {e}")),
+    }
+
+    match translate_via_google_clients5(trimmed, target_lang) {
+        Ok(res) => return Ok(res),
+        Err(e) => errors.push(format!("Google(clients5): {e}")),
     }
 
     match translate_via_lingva(trimmed, target_lang) {
@@ -792,8 +1202,113 @@ mod tests {
     }
 
     #[test]
+    fn parse_google_clients5_response_handles_nested_and_flat_arrays() {
+        let nested = r#"[["你好世界！\n这是一个截图工具。","en"]]"#;
+        let res = parse_google_clients5_response(nested, "zh-CN").expect("parse clients5 nested");
+        assert_eq!(res.source_lang, "en");
+        assert_eq!(res.target_lang, "zh-CN");
+        assert_eq!(res.translated_text, "你好世界！\n这是一个截图工具。");
+        assert_eq!(res.engine, "Google");
+
+        let flat = r#"["Hello world"]"#;
+        let res2 = parse_google_clients5_response(flat, "en").expect("parse clients5 flat");
+        assert_eq!(res2.source_lang, "auto");
+        assert_eq!(res2.translated_text, "Hello world");
+
+        assert!(parse_google_clients5_response("[]", "en").is_err());
+    }
+
+    #[test]
+    fn parse_edge_response_extracts_detected_lang_and_text() {
+        let ok_json = r#"[{"detectedLanguage":{"language":"en","score":1.0},"translations":[{"text":"你好世界","to":"zh-Hans"}]}]"#;
+        let res = parse_edge_response(ok_json, "zh-CN").expect("parse edge");
+        assert_eq!(res.source_lang, "en");
+        assert_eq!(res.target_lang, "zh-CN");
+        assert_eq!(res.translated_text, "你好世界");
+        assert_eq!(res.engine, "Microsoft Edge");
+
+        assert!(parse_edge_response("[]", "zh-CN").is_err());
+    }
+
+    #[test]
+    fn split_text_chunks_preserves_lines_sentences_and_utf8_boundaries() {
+        let multi = "First line.\nSecond line.\nThird line.";
+        let chunks = split_text_chunks(multi, 25);
+        assert_eq!(chunks, vec!["First line.\nSecond line.", "Third line."]);
+        assert!(chunks.iter().all(|c| c.len() <= 25));
+
+        // Long Chinese text without newlines must split cleanly at UTF-8 & sentence boundaries.
+        let long_zh = "第一句话很长用于测试分段。第二句话也是中文内容！第三句话继续验证边界？";
+        let zh_chunks = split_text_chunks(long_zh, 45);
+        assert!(zh_chunks.len() >= 2);
+        assert!(zh_chunks.iter().all(|c| c.len() <= 45));
+        assert_eq!(zh_chunks.concat(), long_zh);
+    }
+
+    #[test]
+    fn translate_chunked_preserves_line_breaks_across_chunks() {
+        let input = "Line one\nLine two\nLine three";
+        let res = translate_chunked(input, 18, |chunk| {
+            Ok(TranslationResult {
+                source_lang: "en".to_string(),
+                target_lang: "zh-CN".to_string(),
+                translated_text: format!("[{chunk}]"),
+                engine: "Mock".to_string(),
+            })
+        })
+        .expect("chunked translate");
+        assert_eq!(res.translated_text, "[Line one\nLine two]\n[Line three]");
+        assert_eq!(res.source_lang, "en");
+        assert_eq!(res.engine, "Mock");
+    }
+
+    #[test]
+    fn parse_url_handles_query_without_slash() {
+        let u = parse_url("https://example.com?q=hello").expect("query without slash");
+        assert_eq!(u.host, "example.com");
+        assert_eq!(u.path_and_query, "/?q=hello");
+    }
+
+    #[test]
     fn translate_text_rejects_empty_input() {
         let cfg = AppConfig::default();
         assert!(translate_text("   \n\t ", &cfg, None).is_err());
+    }
+
+    #[test]
+    #[ignore = "hits live public translation endpoints"]
+    fn live_smoke_translate_en_zh_and_chunked_mymemory() {
+        let cfg = AppConfig::default();
+
+        let en_to_zh = translate_text("Hello, world!\nThis is a screenshot tool.", &cfg, None)
+            .expect("live en->zh translation failed");
+        println!(
+            "[live en->zh] engine={} {}->{} => {:?}",
+            en_to_zh.engine, en_to_zh.source_lang, en_to_zh.target_lang, en_to_zh.translated_text
+        );
+        assert_eq!(en_to_zh.target_lang, "zh-CN");
+        assert!(en_to_zh.translated_text.contains('\n'));
+
+        let zh_to_en = translate_text("你好世界，这是一个截图工具", &cfg, None)
+            .expect("live zh->en translation failed");
+        println!(
+            "[live zh->en] engine={} {}->{} => {:?}",
+            zh_to_en.engine, zh_to_en.source_lang, zh_to_en.target_lang, zh_to_en.translated_text
+        );
+        assert_eq!(zh_to_en.target_lang, "en");
+        assert!(zh_to_en.translated_text.is_ascii() || !zh_to_en.translated_text.is_empty());
+
+        // Verify MyMemory chunking works live even when input exceeds MyMemory's 500-char limit.
+        let long_en = "This is paragraph one of a long OCR capture for testing chunked translation.\n"
+            .repeat(8);
+        assert!(long_en.len() > 500);
+        let mm = translate_via_mymemory(long_en.trim(), "zh-CN")
+            .expect("live chunked MyMemory failed");
+        println!(
+            "[live mymemory chunked] len={} -> {:?}",
+            mm.translated_text.len(),
+            mm.translated_text.chars().take(80).collect::<String>()
+        );
+        assert!(!mm.translated_text.is_empty());
     }
 }

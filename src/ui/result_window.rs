@@ -25,9 +25,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW,
-    MINMAXINFO, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_NCDESTROY,
-    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    MINMAXINFO, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -52,6 +52,8 @@ const IDC_BTN_PIN: usize = 204;
 const IDC_BTN_CLOSE: usize = 205;
 
 const EM_SETSEL: u32 = 0x00B1;
+const EM_SETLIMITTEXT: u32 = 0x00C5;
+const BN_CLICKED_CODE: usize = 0;
 const TRANSLATING_PLACEHOLDER: &str = "正在翻译...";
 
 /// Base logical window dimensions at 96 DPI.
@@ -192,13 +194,31 @@ pub(crate) fn from_crlf(text: &str) -> String {
 }
 
 /// Picks the next target language when the user clicks "翻译 / 切换中英".
+///
+/// - If the OCR text was edited since the last translation, auto-detects fresh from `source_text`.
+/// - If the previous translation of the same text failed, retries the same target language.
+/// - Otherwise toggles cleanly between `"zh-CN"` and `"en"`.
 pub(crate) fn next_toggle_target(
     last_target: Option<&str>,
+    last_source: Option<&str>,
+    last_failed: bool,
     source_text: &str,
     configured_target: &str,
 ) -> &'static str {
+    let trimmed = source_text.trim();
+    let source_changed = last_source.map(str::trim) != Some(trimmed);
+    if source_changed {
+        return translate::detect_target_lang(trimmed, configured_target);
+    }
+
     match last_target {
-        None => translate::detect_target_lang(source_text, configured_target),
+        None => translate::detect_target_lang(trimmed, configured_target),
+        Some(prev) if last_failed => match prev.to_ascii_lowercase().as_str() {
+            "en" => "en",
+            "ja" => "ja",
+            "ko" => "ko",
+            _ => "zh-CN",
+        },
         Some(prev) if prev.eq_ignore_ascii_case("en") => "zh-CN",
         Some(_) => "en",
     }
@@ -228,8 +248,10 @@ struct ResultWindowState {
     body_font: HFONT,
     label_font: HFONT,
     bg_brush: HBRUSH,
+    edit_brush: HBRUSH,
     latest_request_id: Arc<AtomicU64>,
     last_target_lang: Option<String>,
+    last_translated_source: Option<String>,
     last_translation_failed: bool,
     cancelled: Arc<AtomicBool>,
     pending_result: PendingTranslation,
@@ -273,6 +295,9 @@ impl Drop for ResultWindowState {
             }
             if !self.bg_brush.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
+            }
+            if !self.edit_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.edit_brush.0));
             }
         }
     }
@@ -391,8 +416,12 @@ fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang:
     };
 
     let source_text = get_window_text_utf8(ocr_edit);
-    if source_text.trim().is_empty() {
+    let source_trimmed = source_text.trim();
+    if source_trimmed.is_empty() {
         if let Ok(mut st) = cell.try_borrow_mut() {
+            // Invalidate any in-flight background translation so it cannot overwrite the empty notice.
+            st.latest_request_id.fetch_add(1, Ordering::AcqRel);
+            st.last_translated_source = None;
             st.last_translation_failed = true;
         }
         set_window_text_utf8(trans_label, "翻译结果（原文为空）");
@@ -406,6 +435,7 @@ fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang:
         };
         let req_id = st.latest_request_id.fetch_add(1, Ordering::AcqRel) + 1;
         st.last_target_lang = Some(target_lang.to_string());
+        st.last_translated_source = Some(source_trimmed.to_string());
         st.last_translation_failed = false;
         (
             req_id,
@@ -485,6 +515,9 @@ unsafe extern "system" fn edit_subclass_proc(
             let _ = SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
             return LRESULT(0);
         }
+    } else if msg == WM_CHAR && wparam.0 == 0x01 {
+        // Swallow Ctrl+A control character (SOH) so the multiline EDIT control does not beep.
+        return LRESULT(0);
     }
     let orig = ORIG_EDIT_WNDPROC.load(Ordering::Acquire);
     if orig != 0 {
@@ -615,6 +648,7 @@ pub fn show_ocr_result_window(
     }
 
     let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x00FA_F7F5)) }; // RGB(245, 247, 250)
+    let edit_brush = unsafe { CreateSolidBrush(COLORREF(0x00FF_FFFF)) }; // RGB(255, 255, 255)
     let body_font = create_ui_font(dpi, 15, FW_NORMAL.0 as i32);
     let label_font = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
 
@@ -641,7 +675,6 @@ pub fn show_ocr_result_window(
             | WS_VISIBLE.0
             | WS_VSCROLL.0
             | WS_TABSTOP.0
-            | WS_BORDER.0
             | ES_MULTILINE as u32
             | ES_AUTOVSCROLL as u32
             | ES_WANTRETURN as u32,
@@ -740,6 +773,16 @@ pub fn show_ocr_result_window(
     subclass_child(ocr_edit, &ORIG_EDIT_WNDPROC, Some(edit_subclass_proc));
     subclass_child(trans_edit, &ORIG_EDIT_WNDPROC, Some(edit_subclass_proc));
 
+    // Raise default 30KB Win32 multiline EDIT text limit so large OCR captures never truncate.
+    unsafe {
+        if !ocr_edit.is_invalid() {
+            let _ = SendMessageW(ocr_edit, EM_SETLIMITTEXT, WPARAM(0), LPARAM(0));
+        }
+        if !trans_edit.is_invalid() {
+            let _ = SendMessageW(trans_edit, EM_SETLIMITTEXT, WPARAM(0), LPARAM(0));
+        }
+    }
+
     set_window_text_utf8(ocr_edit, &to_crlf(&ocr_text));
 
     // Attach heap state only after CreateWindowExW has succeeded so WM_NCDESTROY is the sole owner.
@@ -754,8 +797,10 @@ pub fn show_ocr_result_window(
         body_font,
         label_font,
         bg_brush,
+        edit_brush,
         latest_request_id: Arc::new(AtomicU64::new(0)),
         last_target_lang: None,
+        last_translated_source: None,
         last_translation_failed: false,
         cancelled: Arc::new(AtomicBool::new(false)),
         pending_result: Arc::new(Mutex::new(None)),
@@ -848,6 +893,15 @@ unsafe extern "system" fn result_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_CTLCOLOREDIT => {
+            if let Ok(st) = cell.try_borrow() {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                SetTextColor(hdc, COLORREF(0x002A_170F)); // deep slate text
+                SetBkColor(hdc, COLORREF(0x00FF_FFFF)); // crisp white edit background
+                return LRESULT(st.edit_brush.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 let _ = DestroyWindow(hwnd);
@@ -857,6 +911,10 @@ unsafe extern "system" fn result_wnd_proc(
         }
         WM_COMMAND => {
             let ctrl_id = wparam.0 & 0xFFFF;
+            let notify_code = (wparam.0 >> 16) & 0xFFFF;
+            if notify_code != BN_CLICKED_CODE {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             match ctrl_id {
                 IDC_BTN_COPY_OCR => {
                     let handles = cell.try_borrow().ok().map(|st| (st.ocr_edit, st.ocr_label));
@@ -891,13 +949,27 @@ unsafe extern "system" fn result_wnd_proc(
                         (
                             st.ocr_edit,
                             st.last_target_lang.clone(),
+                            st.last_translated_source.clone(),
+                            st.last_translation_failed,
                             st.config.translate_target_lang.clone(),
                         )
                     });
-                    if let Some((ocr_edit, last_target, configured_target)) = info {
+                    if let Some((
+                        ocr_edit,
+                        last_target,
+                        last_source,
+                        last_failed,
+                        configured_target,
+                    )) = info
+                    {
                         let text = get_window_text_utf8(ocr_edit);
-                        let next_target =
-                            next_toggle_target(last_target.as_deref(), &text, &configured_target);
+                        let next_target = next_toggle_target(
+                            last_target.as_deref(),
+                            last_source.as_deref(),
+                            last_failed,
+                            &text,
+                            &configured_target,
+                        );
                         start_translation(hwnd, cell, next_target);
                     }
                     LRESULT(0)
@@ -1001,11 +1073,39 @@ mod tests {
     }
 
     #[test]
-    fn next_toggle_target_alternates_between_zh_and_en() {
-        assert_eq!(next_toggle_target(None, "Hello world", "auto"), "zh-CN");
-        assert_eq!(next_toggle_target(None, "你好世界", "auto"), "en");
-        assert_eq!(next_toggle_target(Some("zh-CN"), "Hello", "auto"), "en");
-        assert_eq!(next_toggle_target(Some("en"), "Hello", "auto"), "zh-CN");
+    fn next_toggle_target_alternates_and_handles_edits_and_retries() {
+        // Initial translation (no prior source) auto-detects target language.
+        assert_eq!(
+            next_toggle_target(None, None, false, "Hello world", "auto"),
+            "zh-CN"
+        );
+        assert_eq!(
+            next_toggle_target(None, None, false, "你好世界", "auto"),
+            "en"
+        );
+        // Same source, previous succeeded -> toggles cleanly between zh-CN and en.
+        assert_eq!(
+            next_toggle_target(Some("zh-CN"), Some("Hello"), false, "Hello", "auto"),
+            "en"
+        );
+        assert_eq!(
+            next_toggle_target(Some("en"), Some("Hello"), false, "Hello", "auto"),
+            "zh-CN"
+        );
+        // Same source, previous failed -> retries the same target instead of flipping.
+        assert_eq!(
+            next_toggle_target(Some("zh-CN"), Some("Hello"), true, "Hello", "auto"),
+            "zh-CN"
+        );
+        // User edited OCR text -> re-detects target language fresh from the new text.
+        assert_eq!(
+            next_toggle_target(Some("zh-CN"), Some("Hello"), false, "Good morning", "auto"),
+            "zh-CN"
+        );
+        assert_eq!(
+            next_toggle_target(Some("en"), Some("你好"), false, "Hello again", "auto"),
+            "zh-CN"
+        );
     }
 
     #[test]
