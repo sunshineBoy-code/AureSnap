@@ -6,10 +6,10 @@
 
 **基于 Rust 与 Direct2D 打造的 Windows 原生极速截图、贴图、离线 OCR、滚动长截图与双语翻译工具**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.0-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-jietu/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-jietu/releases/latest)
+[![Version](https://img.shields.io/badge/Version-v1.0.0-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![CI](https://github.com/sunshineBoy-code/hg-jietu/actions/workflows/ci.yml/badge.svg)](https://github.com/sunshineBoy-code/hg-jietu/actions/workflows/ci.yml)
+[![CI](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml/badge.svg)](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml)
 
 </div>
 
@@ -19,9 +19,9 @@
 
 单文件绿色免安装（约 1.5 MB），无需任何第三方运行时依赖，双击即用：
 
-- **直接下载 Windows 64位单文件版**：[HGPrism.exe (Latest)](https://github.com/sunshineBoy-code/hg-jietu/releases/latest/download/HGPrism.exe)
-- **SHA-256 校验文件**：[HGPrism.exe.sha256](https://github.com/sunshineBoy-code/hg-jietu/releases/latest/download/HGPrism.exe.sha256)
-- **全部历史版本**：[GitHub Releases](https://github.com/sunshineBoy-code/hg-jietu/releases)
+- **直接下载 Windows 64位单文件版**：[HGPrism.exe (Latest)](https://github.com/sunshineBoy-code/hg-prism/releases/latest/download/HGPrism.exe)
+- **SHA-256 校验文件**：[HGPrism.exe.sha256](https://github.com/sunshineBoy-code/hg-prism/releases/latest/download/HGPrism.exe.sha256)
+- **全部历史版本**：[GitHub Releases](https://github.com/sunshineBoy-code/hg-prism/releases)
 
 > 下载后可在 PowerShell 中运行 `Get-FileHash .\HGPrism.exe -Algorithm SHA256` 与 `.sha256` 校验文件比对完整性。
 
@@ -118,7 +118,7 @@ scroll_max_frames = 30
 scroll_delay_ms = 260
 
 # 自动更新配置
-update_repo = "sunshineBoy-code/hg-jietu"
+update_repo = "sunshineBoy-code/hg-prism"
 update_manifest_url = ""
 auto_check_updates = true
 ```
@@ -137,8 +137,8 @@ auto_check_updates = true
 
 ```powershell
 # 克隆仓库
-git clone https://github.com/sunshineBoy-code/hg-jietu.git
-cd hg-jietu
+git clone https://github.com/sunshineBoy-code/hg-prism.git
+cd hg-prism
 
 # 运行单元测试
 cargo test

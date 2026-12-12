@@ -56,7 +56,7 @@ impl Default for AppConfig {
             translate_api_key: String::new(),
             scroll_max_frames: 30,
             scroll_delay_ms: 260,
-            update_repo: "sunshineBoy-code/hg-jietu".to_string(),
+            update_repo: "sunshineBoy-code/hg-prism".to_string(),
             update_manifest_url: String::new(),
             auto_check_updates: true,
         }
@@ -201,7 +201,7 @@ mod tests {
         assert_eq!(cfg.translate_api_key, "");
         assert_eq!(cfg.scroll_max_frames, 30);
         assert_eq!(cfg.scroll_delay_ms, 260);
-        assert_eq!(cfg.update_repo, "sunshineBoy-code/hg-jietu");
+        assert_eq!(cfg.update_repo, "sunshineBoy-code/hg-prism");
         assert_eq!(cfg.update_manifest_url, "");
         assert!(cfg.auto_check_updates);
     }
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(partial.translate_api_key, "");
         assert_eq!(partial.scroll_max_frames, 30);
         assert_eq!(partial.scroll_delay_ms, 260);
-        assert_eq!(partial.update_repo, "sunshineBoy-code/hg-jietu");
+        assert_eq!(partial.update_repo, "sunshineBoy-code/hg-prism");
         assert_eq!(partial.update_manifest_url, "");
         assert!(partial.auto_check_updates);
 
