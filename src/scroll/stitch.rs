@@ -151,6 +151,10 @@ impl ScrollStitcher {
         }
     }
 
+    pub fn at_height_limit(&self) -> bool {
+        self.total_height >= self.max_height
+    }
+
     /// Returns the number of stitched frames accumulated so far.
     pub fn frame_count(&self) -> usize {
         self.frame_count
@@ -766,6 +770,7 @@ mod tests {
                 total_height: 220,
             }
         );
+        assert!(!stitcher.at_height_limit());
         // 220 + 60 = 280 -> capped at 250 (dy clamped to 30)
         assert_eq!(
             stitcher.push_frame(slice_frame(&doc, width, 120, viewport_h, 0, 0)),
@@ -774,6 +779,7 @@ mod tests {
                 total_height: 250,
             }
         );
+        assert!(stitcher.at_height_limit());
         // Already at cap -> does not overflow or panic
         assert_eq!(
             stitcher.push_frame(slice_frame(&doc, width, 180, viewport_h, 0, 0)),

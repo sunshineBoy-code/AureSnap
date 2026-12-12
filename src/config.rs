@@ -117,7 +117,8 @@ impl AppConfig {
         }
         let serialized =
             toml::to_string_pretty(self).map_err(|e| format!("failed to serialize config: {e}"))?;
-        fs::write(path, serialized).map_err(|e| format!("failed to write config file: {e}"))
+        crate::platform::atomic_write(path, serialized.as_bytes())
+            .map_err(|e| format!("写入配置文件失败：{e}"))
     }
 }
 

@@ -1,5 +1,6 @@
 //! System tray icon, global hotkeys, Windows autostart, balloon notifications, and Save As dialog.
 
+#[cfg(test)]
 use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -856,7 +857,8 @@ pub fn save_image_to_file(
         return Err("仅支持 PNG、JPG、JPEG 格式，请检查文件扩展名".into());
     };
 
-    fs::write(path, bytes).map_err(|e| format!("failed to write image to {}: {e}", path.display()))
+    super::atomic_write(path, &bytes)
+        .map_err(|e| format!("写入图片失败（{}）：{e}", path.display()))
 }
 
 #[cfg(test)]
@@ -1034,7 +1036,7 @@ mod tests {
         let t2 = u32::from_le_bytes(rsrc[32..36].try_into().unwrap());
         assert_eq!([t0, t1, t2], [3, 14, 16]);
 
-        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.5.0 ProductName "HG Prism" in `.rsrc`.
+        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and ProductName "HG Prism" in `.rsrc`.
         let magic = 0xFEEF_04BDu32.to_le_bytes();
         assert!(
             rsrc.windows(4).any(|w| w == magic),
@@ -1048,13 +1050,13 @@ mod tests {
             rsrc.windows(product_utf16.len()).any(|w| w == product_utf16),
             "ProductName 'HG Prism' not found in .rsrc"
         );
-        let ver_utf16: Vec<u8> = "1.0.5.0"
+        let ver_utf16: Vec<u8> = concat!(env!("CARGO_PKG_VERSION"), ".0")
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(
             rsrc.windows(ver_utf16.len()).any(|w| w == ver_utf16),
-            "Version '1.0.5.0' not found in .rsrc"
+            "Package version not found in .rsrc"
         );
     }
 
@@ -1065,7 +1067,6 @@ mod tests {
             check_update_menu_label(),
             format!("检查更新 (v{})", env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(check_update_menu_label(), "检查更新 (v1.0.5)");
     }
 
     #[test]

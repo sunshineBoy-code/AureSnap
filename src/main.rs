@@ -66,6 +66,8 @@ const CONTROLLER_WINDOW_CLASS: PCWSTR = w!("JietuControllerWindow");
 const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\JietuSnipasteSingleInstanceMutex");
 const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 310;
 const WM_UPDATE_APPLY_DONE: u32 = WM_APP + 311;
+const WM_SET_ENGINE: u32 = WM_APP + 312;
+const WM_GET_ENGINE: u32 = WM_APP + 313;
 const RELEASE_NOTES_MAX_CHARS: usize = 400;
 
 struct UpdateCheckCompletion {
@@ -589,12 +591,7 @@ fn dispatch_scroll_action(
             screen_x,
             screen_y,
         }) => {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                let st = &mut *state;
-                let _ = st
-                    .pin_manager
-                    .create_pin(image, screen_x, screen_y, &st.config);
-            }
+            create_pin(hwnd, cell, image, screen_x, screen_y);
         }
         Err(err) => {
             tray::show_balloon_tip(hwnd, "HG Prism 滚动截图", &format!("滚动截图失败：{err}"));
@@ -688,12 +685,7 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
             screen_x,
             screen_y,
         } => {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                let st = &mut *state;
-                let _ = st
-                    .pin_manager
-                    .create_pin(image, screen_x, screen_y, &st.config);
-            }
+            create_pin(hwnd, cell, image, screen_x, screen_y);
         }
         OverlayAction::CopyColor(color_text) => {
             if let Err(err) = clipboard::copy_text_to_clipboard(&color_text) {
@@ -715,26 +707,45 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
     }
 }
 
-fn trigger_pin_ocr_text(cell: &RefCell<ControllerState>) {
-    let Some(text) = ui::result_window::take_pending_pin_text() else {
-        return;
+fn create_pin(
+    hwnd: HWND,
+    cell: &RefCell<ControllerState>,
+    img: types::CapturedImage,
+    x: i32,
+    y: i32,
+) {
+    let result = match cell.try_borrow_mut() {
+        Ok(mut state) => {
+            let st = &mut *state;
+            st.pin_manager.create_pin(img, x, y, &st.config)
+        }
+        Err(_) => Err("程序正忙，请稍后重试".to_string()),
     };
-    let Ok(img) = pin::render_text_to_pin_image(&text) else {
-        return;
+    if let Err(err) = result {
+        tray::show_balloon_tip(hwnd, "创建贴图失败", &err);
+    }
+}
+
+fn pin_at_cursor(
+    hwnd: HWND,
+    cell: &RefCell<ControllerState>,
+    image: Result<types::CapturedImage, String>,
+) {
+    let img = match image {
+        Ok(img) => img,
+        Err(err) => {
+            tray::show_balloon_tip(hwnd, "贴图失败", &err);
+            return;
+        }
     };
     let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        tray::show_balloon_tip(hwnd, "贴图失败", "无法获取鼠标位置");
+        return;
     }
-    let screen_x = pt.x - (img.width as i32) / 2;
-    let screen_y = pt.y - (img.height as i32) / 2;
-
-    if let Ok(mut state) = cell.try_borrow_mut() {
-        let st = &mut *state;
-        let _ = st
-            .pin_manager
-            .create_pin(img, screen_x, screen_y, &st.config);
-    }
+    let x = pt.x - (img.width as i32) / 2;
+    let y = pt.y - (img.height as i32) / 2;
+    create_pin(hwnd, cell, img, x, y);
 }
 
 fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig) {
@@ -749,30 +760,16 @@ fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig) {
     }
 }
 
-fn trigger_pin_clipboard(cell: &RefCell<ControllerState>) {
-    let img = if let Ok(Some(img)) = clipboard::read_image_from_clipboard() {
-        img
-    } else if let Ok(Some(text)) = clipboard::read_text_from_clipboard() {
-        match pin::render_text_to_pin_image(&text) {
-            Ok(card) => card,
-            Err(_) => return,
-        }
-    } else {
-        return;
-    };
-
-    let mut pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
+fn clipboard_pin_image() -> Result<types::CapturedImage, String> {
+    let image = clipboard::read_image_from_clipboard();
+    if let Ok(Some(img)) = image {
+        return Ok(img);
     }
-    let screen_x = pt.x - (img.width as i32) / 2;
-    let screen_y = pt.y - (img.height as i32) / 2;
-
-    if let Ok(mut state) = cell.try_borrow_mut() {
-        let st = &mut *state;
-        let _ = st
-            .pin_manager
-            .create_pin(img, screen_x, screen_y, &st.config);
+    match clipboard::read_text_from_clipboard() {
+        Ok(Some(text)) if !text.trim().is_empty() => pin::render_text_to_pin_image(&text)
+            .map_err(|e| format!("无法生成文字贴图：{e}")),
+        Ok(_) if image.is_ok() => Err("剪贴板中没有可用的图片或文字".into()),
+        _ => Err("无法读取剪贴板，请重新复制后重试".into()),
     }
 }
 
@@ -910,7 +907,7 @@ unsafe extern "system" fn controller_wnd_proc(
         WM_HOTKEY => {
             match wparam.0 as i32 {
                 HOTKEY_ID_CAPTURE => trigger_capture(hwnd, cell),
-                HOTKEY_ID_PIN => trigger_pin_clipboard(cell),
+                HOTKEY_ID_PIN => pin_at_cursor(hwnd, cell, clipboard_pin_image()),
                 HOTKEY_ID_SCROLL => trigger_scroll_capture(hwnd, cell),
                 _ => {}
             }
@@ -943,7 +940,7 @@ unsafe extern "system" fn controller_wnd_proc(
             match cmd {
                 IDM_CAPTURE => trigger_capture(hwnd, cell),
                 IDM_SCROLL_CAPTURE => trigger_scroll_capture(hwnd, cell),
-                IDM_PIN_CLIPBOARD => trigger_pin_clipboard(cell),
+                IDM_PIN_CLIPBOARD => pin_at_cursor(hwnd, cell, clipboard_pin_image()),
                 IDM_DISABLE_CLICKTHROUGH => {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         state.pin_manager.disable_all_click_through();
@@ -972,8 +969,28 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         WM_PIN_TEXT_REQUEST => {
-            trigger_pin_ocr_text(cell);
+            if let Some(text) = ui::result_window::take_pending_pin_text() {
+                pin_at_cursor(hwnd, cell, pin::render_text_to_pin_image(&text));
+            }
             LRESULT(0)
+        }
+        WM_SET_ENGINE => {
+            if let Some((id, _)) = translate::TRANSLATE_ENGINES.get(wparam.0) {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.config.translate_engine = id.to_string();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_GET_ENGINE => {
+            // Reserve zero for unavailable state so a pin can keep its snapshot.
+            let index = cell.try_borrow().ok().map(|state| {
+                ui::result_window::find_option_index(
+                    translate::TRANSLATE_ENGINES,
+                    &state.config.translate_engine,
+                )
+            });
+            LRESULT(index.map_or(0, |i| i as isize + 1))
         }
         WM_HOTKEYS_UPDATED => {
             reload_config_and_hotkeys(hwnd, cell, "快捷键已保存并生效");

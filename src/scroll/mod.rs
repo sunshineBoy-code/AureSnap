@@ -110,6 +110,7 @@ enum ScrollMode {
     Running,
     Paused,
     ReachedBottom,
+    HeightLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,6 +401,10 @@ fn format_status_text(
         ScrollMode::Paused => {
             format!("已暂停（可手动滚动） · {} 帧 · {}×{}", frame_count, dims.0, dims.1)
         }
+        ScrollMode::HeightLimit => format!(
+            "已达高度上限（{} 像素），请保存后分段截图",
+            dims.1
+        ),
         ScrollMode::ReachedBottom => {
             if reached_max_frames {
                 format!(
@@ -420,7 +425,7 @@ fn border_color_for_mode(mode: ScrollMode) -> COLORREF {
     match mode {
         ScrollMode::Running => COLOR_BORDER_ACTIVE,
         ScrollMode::Paused => COLOR_BORDER_PAUSED,
-        ScrollMode::ReachedBottom => COLOR_BORDER_DONE,
+        ScrollMode::ReachedBottom | ScrollMode::HeightLimit => COLOR_BORDER_DONE,
     }
 }
 
@@ -492,6 +497,7 @@ impl ScrollController {
 
     fn pause_button_label(&self) -> &'static str {
         match self.mode {
+            ScrollMode::HeightLimit => "已达上限",
             ScrollMode::Running => "暂停 (Space)",
             ScrollMode::Paused | ScrollMode::ReachedBottom => "继续 (Space)",
         }
@@ -526,6 +532,7 @@ impl ScrollController {
 
     fn toggle_pause_resume(&mut self) -> (HWND, HWND, COLORREF, &'static str) {
         match self.mode {
+            ScrollMode::HeightLimit => {}
             ScrollMode::Running => {
                 self.mode = ScrollMode::Paused;
             }
@@ -1005,7 +1012,7 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
     }
 
     // Do not capture or scroll when already finished at bottom; wait for user action or resume.
-    if mode_before == ScrollMode::ReachedBottom {
+    if matches!(mode_before, ScrollMode::ReachedBottom | ScrollMode::HeightLimit) {
         return;
     }
 
@@ -1027,6 +1034,9 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
                 let frames = st.stitcher.as_ref().map(|s| s.frame_count()).unwrap_or(0);
 
                 match st.mode {
+                    _ if st.stitcher.as_ref().is_some_and(ScrollStitcher::at_height_limit) => {
+                        st.mode = ScrollMode::HeightLimit;
+                    }
                     ScrollMode::Running => match outcome {
                         StitchOutcome::Unchanged => {
                             st.unchanged_streak += 1;
@@ -1050,7 +1060,7 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
                             st.mode = ScrollMode::ReachedBottom;
                         }
                     }
-                    ScrollMode::ReachedBottom => {}
+                    ScrollMode::ReachedBottom | ScrollMode::HeightLimit => {}
                 }
             }
 
@@ -1543,5 +1553,8 @@ mod tests {
 
         let capped = format_status_text(ScrollMode::ReachedBottom, 30, (800, 10000), true);
         assert!(capped.contains("已达最大帧数"));
+        let limit = format_status_text(ScrollMode::HeightLimit, 10, (800, 16384), false);
+        assert!(limit.contains("高度上限") && limit.contains("16384"));
+        assert!(!limit.contains("底部"));
     }
 }

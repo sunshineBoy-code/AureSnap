@@ -760,8 +760,17 @@ pub fn show_ocr_result_window(
     owner_hwnd: HWND,
     ocr_text: String,
     auto_translate: bool,
-    config: AppConfig,
+    mut config: AppConfig,
 ) {
+    // Existing pins retain a snapshot taken before the engine may have changed.
+    if !owner_hwnd.is_invalid() {
+        let index = unsafe { SendMessageW(owner_hwnd, crate::WM_GET_ENGINE, WPARAM(0), LPARAM(0)) };
+        if index.0 > 0 {
+            if let Some((id, _)) = translate::TRANSLATE_ENGINES.get(index.0 as usize - 1) {
+                config.translate_engine = id.to_string();
+            }
+        }
+    }
     ensure_window_class_registered();
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
@@ -1189,16 +1198,30 @@ unsafe extern "system" fn result_wnd_proc(
                             if let Ok(mut st) = cell.try_borrow_mut() {
                                 st.config.translate_engine = engine_id.to_string();
                             }
-                            if let Err(err) = AppConfig::load().and_then(|mut cfg| {
+                            let saved = AppConfig::load().and_then(|mut cfg| {
                                 cfg.translate_engine = engine_id.to_string();
                                 cfg.save()
-                            }) {
-                                if let Ok(st) = cell.try_borrow() {
-                                    crate::platform::tray::show_balloon_tip(
-                                        st.owner_hwnd,
+                            });
+                            let owner = cell.try_borrow().ok().map(|st| st.owner_hwnd);
+                            if let Some(owner) = owner {
+                                match saved {
+                                    Ok(()) => {
+                                        let index = find_option_index(
+                                            translate::TRANSLATE_ENGINES,
+                                            engine_id,
+                                        );
+                                        SendMessageW(
+                                            owner,
+                                            crate::WM_SET_ENGINE,
+                                            WPARAM(index),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    Err(err) => crate::platform::tray::show_balloon_tip(
+                                        owner,
                                         "翻译引擎设置未保存",
                                         &err,
-                                    );
+                                    ),
                                 }
                             }
                             start_translation(hwnd, cell, Some(engine_id), lang_id);
