@@ -1042,7 +1042,7 @@ mod tests {
         let t2 = u32::from_le_bytes(rsrc[32..36].try_into().unwrap());
         assert_eq!([t0, t1, t2], [3, 14, 16]);
 
-        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.3.0 ProductName "HG Prism" in `.rsrc`.
+        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.4.0 ProductName "HG Prism" in `.rsrc`.
         let magic = 0xFEEF_04BDu32.to_le_bytes();
         assert!(
             rsrc.windows(4).any(|w| w == magic),
@@ -1056,13 +1056,13 @@ mod tests {
             rsrc.windows(product_utf16.len()).any(|w| w == product_utf16),
             "ProductName 'HG Prism' not found in .rsrc"
         );
-        let ver_utf16: Vec<u8> = "1.0.3.0"
+        let ver_utf16: Vec<u8> = "1.0.4.0"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(
             rsrc.windows(ver_utf16.len()).any(|w| w == ver_utf16),
-            "Version '1.0.3.0' not found in .rsrc"
+            "Version '1.0.4.0' not found in .rsrc"
         );
     }
 
@@ -1073,7 +1073,7 @@ mod tests {
             check_update_menu_label(),
             format!("检查更新 (v{})", env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(check_update_menu_label(), "检查更新 (v1.0.3)");
+        assert_eq!(check_update_menu_label(), "检查更新 (v1.0.4)");
     }
 
     #[test]

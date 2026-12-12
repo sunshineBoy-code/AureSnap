@@ -33,11 +33,50 @@ impl Drop for WinRtMtaGuard {
     }
 }
 
+/// Bounding box and text of a single recognized OCR word in original image pixel coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrWordBox {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Bounding box, cleaned text, and constituent word boxes of a recognized OCR line in original
+/// image pixel coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OcrLineBox {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub words: Vec<OcrWordBox>,
+}
+
+/// Structured OCR output containing both the formatted full text and per-line/per-word bounding
+/// boxes in original `CapturedImage` pixel coordinates.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OcrResult {
+    pub text: String,
+    pub lines: Vec<OcrLineBox>,
+}
+
 /// Recognizes text from a BGRA `CapturedImage` using Windows native offline OCR (`Windows.Media.Ocr`).
 ///
 /// Runs WinRT OCR on a short-lived MTA worker thread so calling from an STA UI thread never
 /// deadlocks `IAsyncOperation::get()`.
 pub fn recognize_image(img: &CapturedImage, lang_hint: &str) -> Result<String, String> {
+    recognize_image_detailed(img, lang_hint).map(|r| r.text)
+}
+
+/// Recognizes text and structured line/word bounding boxes (in original `CapturedImage` pixel
+/// coordinates) using Windows native offline OCR (`Windows.Media.Ocr`).
+///
+/// Runs WinRT OCR on a short-lived MTA worker thread so calling from an STA UI thread never
+/// deadlocks `IAsyncOperation::get()`.
+pub fn recognize_image_detailed(img: &CapturedImage, lang_hint: &str) -> Result<OcrResult, String> {
     validate_image(img)?;
 
     let width = img.width;
@@ -45,7 +84,8 @@ pub fn recognize_image(img: &CapturedImage, lang_hint: &str) -> Result<String, S
     let bgra = img.bgra.clone();
     let hint = lang_hint.trim().to_string();
 
-    let handle = thread::spawn(move || recognize_on_mta_thread(width, height, bgra, &hint));
+    let handle =
+        thread::spawn(move || recognize_on_mta_thread_detailed(width, height, bgra, &hint));
     handle
         .join()
         .map_err(|_| "OCR 识别线程异常终止".to_string())?
@@ -68,45 +108,71 @@ fn validate_image(img: &CapturedImage) -> Result<(), String> {
     Ok(())
 }
 
-fn recognize_on_mta_thread(
+fn recognize_on_mta_thread_detailed(
     width: u32,
     height: u32,
     bgra: Vec<u8>,
     lang_hint: &str,
-) -> Result<String, String> {
+) -> Result<OcrResult, String> {
     let _rt = WinRtMtaGuard::init();
 
     let engine = create_ocr_engine(lang_hint)?;
     let max_dim = OcrEngine::MaxImageDimension().unwrap_or(2600).max(64);
 
     let pass1 = prepare_pass1_bgra(width, height, &bgra, max_dim);
-    let (ocr_w, ocr_h) = (pass1.width, pass1.height);
 
     // Pass 1: Fast path (smart border padding + smooth bilinear upscaling/downscaling).
-    let text = recognize_bgra_buffer(&engine, ocr_w, ocr_h, &pass1.bgra)?;
-    if !text.trim().is_empty() {
-        return Ok(text);
+    let result = recognize_bgra_buffer_detailed(&engine, &pass1, &pass1.bgra)?;
+    if !result.text.trim().is_empty() {
+        return Ok(result);
     }
 
     // Pass 2: Low-contrast / light-text / dark-mode enhancement.
     let luma = extract_inverted_luma(&pass1);
     let pass2_bgra = prepare_pass2_contrast_bgra(&pass1, &luma);
-    let text = recognize_bgra_buffer(&engine, ocr_w, ocr_h, &pass2_bgra)?;
-    if !text.trim().is_empty() {
-        return Ok(text);
+    let result = recognize_bgra_buffer_detailed(&engine, &pass1, &pass2_bgra)?;
+    if !result.text.trim().is_empty() {
+        return Ok(result);
     }
 
     // Pass 3: Anti-Emoji local adaptive binarization.
     let pass3_bgra = prepare_pass3_adaptive_bgra(&pass1, &luma);
-    recognize_bgra_buffer(&engine, ocr_w, ocr_h, &pass3_bgra)
+    recognize_bgra_buffer_detailed(&engine, &pass1, &pass3_bgra)
 }
 
-fn recognize_bgra_buffer(
+/// Maps a bounding rectangle from preprocessed `Pass1Image` coordinates back into original
+/// `CapturedImage` pixel coordinates, clamped to `[0, orig_w] x [0, orig_h]`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unmap_ocr_rect(
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    pad_x: u32,
+    pad_y: u32,
+    scale_x: f32,
+    scale_y: f32,
+    orig_w: u32,
+    orig_h: u32,
+) -> (f32, f32, f32, f32) {
+    let sx = if scale_x > 0.0 { scale_x } else { 1.0 };
+    let sy = if scale_y > 0.0 { scale_y } else { 1.0 };
+    let max_w = orig_w as f32;
+    let max_h = orig_h as f32;
+
+    let x0 = ((rx - pad_x as f32) / sx).clamp(0.0, max_w);
+    let y0 = ((ry - pad_y as f32) / sy).clamp(0.0, max_h);
+    let x1 = ((rx + rw.max(0.0) - pad_x as f32) / sx).clamp(0.0, max_w);
+    let y1 = ((ry + rh.max(0.0) - pad_y as f32) / sy).clamp(0.0, max_h);
+
+    (x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn recognize_bgra_buffer_detailed(
     engine: &OcrEngine,
-    width: u32,
-    height: u32,
+    pass1: &Pass1Image,
     bgra: &[u8],
-) -> Result<String, String> {
+) -> Result<OcrResult, String> {
     let writer = DataWriter::new().map_err(|e| format!("创建 WinRT DataWriter 失败: {e}"))?;
     writer
         .WriteBytes(bgra)
@@ -118,8 +184,8 @@ fn recognize_bgra_buffer(
     let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
-        width as i32,
-        height as i32,
+        pass1.width as i32,
+        pass1.height as i32,
         BitmapAlphaMode::Premultiplied,
     )
     .map_err(|e| format!("创建 WinRT SoftwareBitmap 失败: {e}"))?;
@@ -139,17 +205,88 @@ fn recognize_bgra_buffer(
         .map_err(|e| format!("读取 OCR 文本行数量失败: {e}"))?;
 
     let mut raw_lines = Vec::with_capacity(count as usize);
+    let mut line_boxes = Vec::with_capacity(count as usize);
+
     for i in 0..count {
         let line = lines
             .GetAt(i)
             .map_err(|e| format!("读取第 {i} 行 OCR 文本失败: {e}"))?;
-        let text = line
+        let line_text = line
             .Text()
-            .map_err(|e| format!("提取第 {i} 行 OCR 字符串失败: {e}"))?;
-        raw_lines.push(text.to_string());
+            .map_err(|e| format!("提取第 {i} 行 OCR 字符串失败: {e}"))?
+            .to_string();
+        raw_lines.push(line_text.clone());
+
+        let clean_line = clean_ocr_line(&line_text);
+        let words_view = line
+            .Words()
+            .map_err(|e| format!("读取第 {i} 行 OCR 词列表失败: {e}"))?;
+        let word_count = words_view
+            .Size()
+            .map_err(|e| format!("读取第 {i} 行 OCR 词数量失败: {e}"))?;
+
+        let mut words = Vec::with_capacity(word_count as usize);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for j in 0..word_count {
+            let word = words_view
+                .GetAt(j)
+                .map_err(|e| format!("读取第 {i} 行第 {j} 个 OCR 词失败: {e}"))?;
+            let wtext = word
+                .Text()
+                .map_err(|e| format!("提取第 {i} 行第 {j} 个 OCR 词文本失败: {e}"))?
+                .to_string();
+            let rect = word
+                .BoundingRect()
+                .map_err(|e| format!("读取第 {i} 行第 {j} 个 OCR 词包围盒失败: {e}"))?;
+
+            let (ox, oy, ow, oh) = unmap_ocr_rect(
+                rect.X,
+                rect.Y,
+                rect.Width,
+                rect.Height,
+                pass1.pad_x,
+                pass1.pad_y,
+                pass1.scale_x,
+                pass1.scale_y,
+                pass1.orig_width,
+                pass1.orig_height,
+            );
+
+            if !wtext.trim().is_empty() {
+                min_x = min_x.min(ox);
+                min_y = min_y.min(oy);
+                max_x = max_x.max(ox + ow);
+                max_y = max_y.max(oy + oh);
+                words.push(OcrWordBox {
+                    text: wtext,
+                    x: ox,
+                    y: oy,
+                    w: ow,
+                    h: oh,
+                });
+            }
+        }
+
+        if !clean_line.is_empty() && !words.is_empty() {
+            line_boxes.push(OcrLineBox {
+                text: clean_line,
+                x: min_x,
+                y: min_y,
+                w: (max_x - min_x).max(0.0),
+                h: (max_y - min_y).max(0.0),
+                words,
+            });
+        }
     }
 
-    Ok(format_ocr_lines(&raw_lines))
+    Ok(OcrResult {
+        text: format_ocr_lines(&raw_lines),
+        lines: line_boxes,
+    })
 }
 
 fn try_engine_for_tag(tag: &str) -> Option<OcrEngine> {
@@ -197,8 +334,12 @@ fn create_ocr_engine(lang_hint: &str) -> Result<OcrEngine, String> {
 pub(crate) struct Pass1Image {
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) orig_width: u32,
+    pub(crate) orig_height: u32,
     pub(crate) pad_x: u32,
     pub(crate) pad_y: u32,
+    pub(crate) scale_x: f32,
+    pub(crate) scale_y: f32,
     pub(crate) upscale_factor: u32,
     pub(crate) bgra: Vec<u8>,
 }
@@ -393,6 +534,8 @@ pub(crate) fn prepare_pass1_bgra(
     };
 
     let resampled = bilinear_resize_bgra(width, height, &opaque, scaled_w, scaled_h);
+    let scale_x = scaled_w as f32 / width.max(1) as f32;
+    let scale_y = scaled_h as f32 / height.max(1) as f32;
 
     let pad_x = desired_pad.min(max_dim.saturating_sub(scaled_w) / 2);
     let pad_y = desired_pad.min(max_dim.saturating_sub(scaled_h) / 2);
@@ -403,8 +546,12 @@ pub(crate) fn prepare_pass1_bgra(
         return Pass1Image {
             width: out_w,
             height: out_h,
+            orig_width: width,
+            orig_height: height,
             pad_x: 0,
             pad_y: 0,
+            scale_x,
+            scale_y,
             upscale_factor,
             bgra: resampled,
         };
@@ -428,8 +575,12 @@ pub(crate) fn prepare_pass1_bgra(
     Pass1Image {
         width: out_w,
         height: out_h,
+        orig_width: width,
+        orig_height: height,
         pad_x,
         pad_y,
+        scale_x,
+        scale_y,
         upscale_factor,
         bgra: padded,
     }
@@ -758,6 +909,44 @@ pub fn format_ocr_lines<S: AsRef<str>>(lines: &[S]) -> String {
         }
     }
     cleaned.join("\n")
+}
+
+/// Returns `true` if `word`'s bounding box intersects the normalized drag selection rectangle
+/// spanned by `start` and `end`.
+pub fn word_intersects_selection(word: &OcrWordBox, start: (f32, f32), end: (f32, f32)) -> bool {
+    let min_x = start.0.min(end.0);
+    let max_x = start.0.max(end.0);
+    let min_y = start.1.min(end.1);
+    let max_y = start.1.max(end.1);
+
+    let wx1 = word.x + word.w.max(0.0);
+    let wy1 = word.y + word.h.max(0.0);
+    wx1 >= min_x && word.x <= max_x && wy1 >= min_y && word.y <= max_y
+}
+
+/// Extracts all OCR words intersecting the normalized drag rectangle between `start` and `end`,
+/// preserving line breaks between distinct `OcrLineBox`es and joining words within a line via
+/// [`clean_ocr_line`] (removing bogus spaces between CJK characters while keeping Latin spaces).
+pub fn extract_selected_text(lines: &[OcrLineBox], start: (f32, f32), end: (f32, f32)) -> String {
+    let mut out_lines = Vec::new();
+
+    for line in lines {
+        let mut selected_words: Vec<&str> = Vec::new();
+        for word in &line.words {
+            if word_intersects_selection(word, start, end) {
+                selected_words.push(word.text.as_str());
+            }
+        }
+        if !selected_words.is_empty() {
+            let joined = selected_words.join(" ");
+            let cleaned = clean_ocr_line(&joined);
+            if !cleaned.is_empty() {
+                out_lines.push(cleaned);
+            }
+        }
+    }
+
+    out_lines.join("\n")
 }
 
 #[cfg(test)]
@@ -1128,5 +1317,80 @@ mod tests {
                 assert!(!msg.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn unmap_ocr_rect_inverts_padding_scaling_and_clamps_bounds() {
+        // 3x upscale with 24px padding on a 100x50 image:
+        // Original word at (10, 5, 20, 12) -> OCR bitmap rect at (24 + 30, 24 + 15, 60, 36).
+        let (x, y, w, h) = unmap_ocr_rect(54.0, 39.0, 60.0, 36.0, 24, 24, 3.0, 3.0, 100, 50);
+        assert!((x - 10.0).abs() < 1e-4);
+        assert!((y - 5.0).abs() < 1e-4);
+        assert!((w - 20.0).abs() < 1e-4);
+        assert!((h - 12.0).abs() < 1e-4);
+
+        // Downscaled 0.5x with 0 padding on a 4000x2000 image:
+        let (dx, dy, dw, dh) = unmap_ocr_rect(100.0, 50.0, 40.0, 20.0, 0, 0, 0.5, 0.5, 4000, 2000);
+        assert!((dx - 200.0).abs() < 1e-4);
+        assert!((dy - 100.0).abs() < 1e-4);
+        assert!((dw - 80.0).abs() < 1e-4);
+        assert!((dh - 40.0).abs() < 1e-4);
+
+        // Out-of-bounds rect starting inside padding and extending past image edge gets clamped.
+        let (cx, cy, cw, ch) = unmap_ocr_rect(10.0, 10.0, 500.0, 300.0, 24, 24, 2.0, 2.0, 100, 50);
+        assert_eq!((cx, cy, cw, ch), (0.0, 0.0, 100.0, 50.0));
+    }
+
+    #[test]
+    fn extract_selected_text_handles_cjk_latin_multiline_and_reversed_drag() {
+        let lines = vec![
+            OcrLineBox {
+                text: "你好世界".to_string(),
+                x: 10.0,
+                y: 10.0,
+                w: 80.0,
+                h: 20.0,
+                words: vec![
+                    OcrWordBox { text: "你".into(), x: 10.0, y: 10.0, w: 18.0, h: 20.0 },
+                    OcrWordBox { text: "好".into(), x: 30.0, y: 10.0, w: 18.0, h: 20.0 },
+                    OcrWordBox { text: "世".into(), x: 50.0, y: 10.0, w: 18.0, h: 20.0 },
+                    OcrWordBox { text: "界".into(), x: 70.0, y: 10.0, w: 18.0, h: 20.0 },
+                ],
+            },
+            OcrLineBox {
+                text: "Hello Rust world".to_string(),
+                x: 10.0,
+                y: 40.0,
+                w: 150.0,
+                h: 20.0,
+                words: vec![
+                    OcrWordBox { text: "Hello".into(), x: 10.0, y: 40.0, w: 40.0, h: 20.0 },
+                    OcrWordBox { text: "Rust".into(), x: 58.0, y: 40.0, w: 36.0, h: 20.0 },
+                    OcrWordBox { text: "world".into(), x: 102.0, y: 40.0, w: 48.0, h: 20.0 },
+                ],
+            },
+        ];
+
+        // Select middle of line 1 ("好世") using reversed drag (bottom-right to top-left).
+        assert_eq!(
+            extract_selected_text(&lines, (60.0, 25.0), (35.0, 12.0)),
+            "好世"
+        );
+
+        // Select across both lines: "你好" on line 1 and "Hello Rust" on line 2.
+        assert_eq!(
+            extract_selected_text(&lines, (12.0, 15.0), (45.0, 50.0)),
+            "你好\nHello"
+        );
+        assert_eq!(
+            extract_selected_text(&lines, (12.0, 15.0), (65.0, 50.0)),
+            "你好世\nHello Rust"
+        );
+
+        // Selection outside all words returns empty string.
+        assert_eq!(
+            extract_selected_text(&lines, (200.0, 200.0), (250.0, 250.0)),
+            ""
+        );
     }
 }

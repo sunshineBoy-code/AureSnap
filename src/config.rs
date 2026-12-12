@@ -35,9 +35,11 @@ pub struct AppConfig {
     pub pin_zoom_step: f32,
     pub pin_opacity_step: f32,
     pub ocr_language: String,
+    pub translate_engine: String,
     pub translate_target_lang: String,
     pub translate_api_url: String,
     pub translate_api_key: String,
+    pub deepl_api_key: String,
     pub scroll_max_frames: usize,
     pub scroll_delay_ms: u32,
     pub update_repo: String,
@@ -69,9 +71,11 @@ impl Default for AppConfig {
             pin_zoom_step: 0.1,
             pin_opacity_step: 0.1,
             ocr_language: "auto".to_string(),
+            translate_engine: "auto".to_string(),
             translate_target_lang: "auto".to_string(),
             translate_api_url: String::new(),
             translate_api_key: String::new(),
+            deepl_api_key: String::new(),
             scroll_max_frames: 30,
             scroll_delay_ms: 260,
             update_repo: "sunshineBoy-code/hg-prism".to_string(),
@@ -349,9 +353,11 @@ mod tests {
         assert!((cfg.pin_zoom_step - 0.1).abs() < 1e-6);
         assert!((cfg.pin_opacity_step - 0.1).abs() < 1e-6);
         assert_eq!(cfg.ocr_language, "auto");
+        assert_eq!(cfg.translate_engine, "auto");
         assert_eq!(cfg.translate_target_lang, "auto");
         assert_eq!(cfg.translate_api_url, "");
         assert_eq!(cfg.translate_api_key, "");
+        assert_eq!(cfg.deepl_api_key, "");
         assert_eq!(cfg.scroll_max_frames, 30);
         assert_eq!(cfg.scroll_delay_ms, 260);
         assert_eq!(cfg.update_repo, "sunshineBoy-code/hg-prism");
@@ -366,9 +372,11 @@ mod tests {
             scroll_hotkey: "Alt+F2".to_string(),
             jpeg_quality: 85,
             ocr_language: "zh-Hans-CN".to_string(),
+            translate_engine: "youdao".to_string(),
             translate_target_lang: "en".to_string(),
             translate_api_url: "https://api.example.com/v1/chat/completions".to_string(),
             translate_api_key: "secret-key".to_string(),
+            deepl_api_key: "deepl-test-key:fx".to_string(),
             scroll_max_frames: 45,
             scroll_delay_ms: 320,
             update_repo: "owner/jietu".to_string(),
@@ -401,9 +409,11 @@ mod tests {
         assert_eq!(partial.redo_hotkey, "Ctrl+Y");
         assert_eq!(partial.jpeg_quality, 92);
         assert_eq!(partial.ocr_language, "auto");
+        assert_eq!(partial.translate_engine, "auto");
         assert_eq!(partial.translate_target_lang, "auto");
         assert_eq!(partial.translate_api_url, "");
         assert_eq!(partial.translate_api_key, "");
+        assert_eq!(partial.deepl_api_key, "");
         assert_eq!(partial.scroll_max_frames, 30);
         assert_eq!(partial.scroll_delay_ms, 260);
         assert_eq!(partial.update_repo, "sunshineBoy-code/hg-prism");

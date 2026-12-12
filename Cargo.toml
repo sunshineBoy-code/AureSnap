@@ -1,6 +1,6 @@
 [package]
 name = "hg-prism"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 description = "HG Prism — Lightweight native Windows screenshot, annotation, OCR, scrolling capture, translation, and screen-pinning tool"
 

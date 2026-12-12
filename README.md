@@ -6,7 +6,7 @@
 
 **基于 Rust 与 Direct2D 打造的 Windows 原生极速截图、贴图、离线 OCR、滚动长截图与双语翻译工具**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.3-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
+[![Version](https://img.shields.io/badge/Version-v1.0.4-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![CI](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml/badge.svg)](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml)
@@ -35,9 +35,9 @@
 | **智能窗口识别** | 自动枚举桌面顶层与子窗口边界，鼠标悬停即可高亮吸附目标窗口或控件区域，支持自由拖拽微调选区。 |
 | **像素放大镜取色** | 选区与悬停时实时显示高倍率像素放大镜，支持 HEX / RGB 颜色值读取，一键 `C` 键复制当前像素色值。 |
 | **矢量标注引擎** | 内置矩形、椭圆、箭头、直线、画笔、**荧光笔**、马赛克、序号与文字工具；按住 `Shift` 绘制正圆/正方形/水平垂直线；文字工具原生支持**中文 IME 候选框实时跟随**。 |
-| **独立 Direct2D 贴图** | 独立硬件加速桌面置顶窗口，支持截图贴图与**剪贴板纯文本便签**；支持滚轮缩放、透明度调节、**缩略图折叠/展开**以及**鼠标穿透（Click-Through）**，不遮挡底层操作。 |
+| **独立 Direct2D 贴图 & 实况文字** | 独立硬件加速桌面置顶窗口，支持截图贴图与**剪贴板纯文本便签**；内置对标 PixPin 的**实况文字（Live Text）自由划选复制**，后台无感完成 OCR 词块定位，悬停自动切换工字光标，直接拖拽框选文字按 `Ctrl+C` 复制或右键翻译（按住 `Alt` 强制拖动窗口）；支持滚轮缩放、透明度调节、**缩略图折叠/展开**以及**鼠标穿透（Click-Through）**。 |
 | **WinRT 离线 OCR** | 直接调用 Windows 内置 WinRT `Windows.Media.Ocr` 引擎，纯本地离线高精度识别中英文与多语言文字，零云端延迟、保护隐私。 |
-| **双语划屏翻译** | 内置 WinHTTP 免 Key 中英双语翻译通道，开箱即用；同时支持配置 **OpenAI 兼容自定义 API**（兼容 DeepSeek、硅基流动、本地 Ollama 等）获得更高质量翻译。 |
+| **多源双语翻译** | 内置 **6 大翻译源**下拉自由切换（`自动优选 / Google / 有道 / MyMemory / DeepL / OpenAI`），双语结果浮窗顶部支持即时切换翻译源与目标语言（自动/简中/英/日/韩）并记住偏好引擎；兼容 DeepL 免费/专业 Key 及 DeepSeek、硅基流动、本地 Ollama 等 OpenAI 兼容接口。 |
 | **抗固定顶栏滚动长截图** | 面向网页与长文档的自动滚轮捕获与图像拼接算法，智能过滤固定导航栏（Sticky Header）与重复帧，流畅输出高清长图。 |
 | **图形化快捷键设置** | 托盘右键菜单内置原生**快捷键设置**窗口，点击输入框直接按下组合键即可录制，支持全部 12 项全局与选区快捷键自定义、冲突检测、一键恢复默认与保存即热重载。 |
 | **轻量驻留与维护** | 系统托盘低内存驻留，支持**开机自启**、TOML **配置热重载**（修改即生效）以及基于 GitHub Releases 的**自动检查更新与无感自更新**。 |
@@ -73,7 +73,8 @@
 
 | 操作 / 快捷键 | 功能说明 |
 | :--- | :--- |
-| 左键拖动 | 移动贴图窗口位置 |
+| 左键拖动（文字区按住 `Alt`） | 移动贴图窗口位置；鼠标悬停贴图文字自动切换工字光标，直接左键拖拽即可划选实况文字 |
+| 右键菜单（选中文字） | 一键「复制选中文字」或「翻译选中文字」 |
 | 鼠标滚轮 | 等比缩放贴图尺寸 |
 | `Ctrl + 滚轮` | 调节贴图窗口透明度 |
 | 双击左键 | 切换**缩略图折叠 / 展开**状态 |

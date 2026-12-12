@@ -29,8 +29,29 @@ const OPENAI_RECEIVE_TIMEOUT_MS: i32 = 20_000;
 
 /// Safe per-request UTF-8 byte limits for chunked translation.
 const GOOGLE_CHUNK_MAX_BYTES: usize = 3_500;
+const YOUDAO_CHUNK_MAX_BYTES: usize = 1_800;
 const MYMEMORY_CHUNK_MAX_BYTES: usize = 420;
 const LINGVA_CHUNK_MAX_BYTES: usize = 420;
+const DEEPL_CHUNK_MAX_BYTES: usize = 4_000;
+
+/// Available translation engine choices `(id, display_label)` exposed to the UI and config.
+pub const TRANSLATE_ENGINES: &[(&str, &str)] = &[
+    ("auto", "自动优选"),
+    ("google", "Google 翻译"),
+    ("youdao", "有道翻译"),
+    ("mymemory", "MyMemory 翻译"),
+    ("deepl", "DeepL API"),
+    ("openai", "OpenAI 兼容"),
+];
+
+/// Available target language choices `(code, display_label)` exposed to the UI and config.
+pub const TARGET_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "自动识别"),
+    ("zh-CN", "简体中文"),
+    ("en", "English"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+];
 
 /// Standard desktop browser User-Agent to avoid 403/429 rejections on public translation endpoints.
 const BROWSER_USER_AGENT: PCWSTR = w!(
@@ -720,6 +741,210 @@ pub fn parse_lingva_response(body: &str, target_lang: &str) -> Result<Translatio
     })
 }
 
+/// Parses the JSON object returned by Youdao's free translation / dictionary endpoints
+/// (`dict.youdao.com/jsonapi_s` as well as classic `fanyi.youdao.com/translate` `translateResult`).
+pub fn parse_youdao_response(body: &str, target_lang: &str) -> Result<TranslationResult, String> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("解析有道翻译响应失败: {e}"))?;
+
+    // 1. Primary sentence translation object from `dict.youdao.com/jsonapi_s`: `fanyi.tran`.
+    if let Some(fanyi) = root.get("fanyi") {
+        if let Some(tran) = fanyi
+            .get("tran")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let source_lang = fanyi
+                .get("type")
+                .and_then(|v| v.as_str())
+                .and_then(parse_youdao_source_from_type)
+                .or_else(|| {
+                    root.get("meta")
+                        .and_then(|m| m.get("guessLanguage"))
+                        .and_then(|v| v.as_str())
+                        .and_then(normalize_youdao_lang_tag)
+                })
+                .unwrap_or("auto")
+                .to_string();
+
+            return Ok(TranslationResult {
+                source_lang,
+                target_lang: target_lang.to_string(),
+                translated_text: tran.to_string(),
+                engine: "有道翻译".to_string(),
+            });
+        }
+    }
+
+    // 2. Classic `fanyi.youdao.com/translate` JSON format: `translateResult: [[{ "tgt": "..." }]]`.
+    if let Some(paragraphs) = root.get("translateResult").and_then(|v| v.as_array()) {
+        let mut lines = Vec::new();
+        for para in paragraphs {
+            let mut line = String::new();
+            if let Some(segs) = para.as_array() {
+                for seg in segs {
+                    if let Some(tgt) = seg.get("tgt").and_then(|v| v.as_str()) {
+                        line.push_str(tgt);
+                    }
+                }
+            }
+            if !line.is_empty() {
+                lines.push(line);
+            }
+        }
+        let combined = lines.join("\n").trim().to_string();
+        if !combined.is_empty() {
+            let source_lang = root
+                .get("type")
+                .and_then(|v| v.as_str())
+                .and_then(parse_youdao_source_from_type)
+                .unwrap_or("auto")
+                .to_string();
+            return Ok(TranslationResult {
+                source_lang,
+                target_lang: target_lang.to_string(),
+                translated_text: combined,
+                engine: "有道翻译".to_string(),
+            });
+        }
+    }
+
+    // 3. Single-word dictionary fallback from `dict.youdao.com/jsonapi_s` (`ce` / `ec` / `web_trans`).
+    let single_word_tran = if target_lang.eq_ignore_ascii_case("en") {
+        root.get("ce")
+            .and_then(|ce| ce.get("word"))
+            .and_then(|w| w.get("trs"))
+            .and_then(|t| t.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("#text"))
+            .and_then(|v| v.as_str())
+    } else {
+        root.get("ec")
+            .and_then(|ec| ec.get("web_trans"))
+            .and_then(|wt| wt.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                root.get("web_trans")
+                    .and_then(|wt| wt.get("web-translation"))
+                    .and_then(|arr| arr.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("trans"))
+                    .and_then(|arr| arr.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("value"))
+                    .and_then(|v| v.as_str())
+            })
+            .or_else(|| {
+                root.get("ec")
+                    .and_then(|ec| ec.get("word"))
+                    .and_then(|w| w.get("trs"))
+                    .and_then(|t| t.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("tran"))
+                    .and_then(|v| v.as_str())
+            })
+    };
+
+    if let Some(tran) = single_word_tran.map(str::trim).filter(|s| !s.is_empty()) {
+        let source_lang = root
+            .get("meta")
+            .and_then(|m| m.get("guessLanguage"))
+            .and_then(|v| v.as_str())
+            .and_then(normalize_youdao_lang_tag)
+            .unwrap_or("auto")
+            .to_string();
+        return Ok(TranslationResult {
+            source_lang,
+            target_lang: target_lang.to_string(),
+            translated_text: tran.to_string(),
+            engine: "有道翻译".to_string(),
+        });
+    }
+
+    Err("有道翻译响应缺少有效译文".to_string())
+}
+
+fn normalize_youdao_lang_tag(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "en" | "eng" => Some("en"),
+        "zh" | "zh-chs" | "zh_cn" | "zh-cn" => Some("zh-CN"),
+        "ja" | "jap" | "jp" => Some("ja"),
+        "ko" | "kr" => Some("ko"),
+        _ => None,
+    }
+}
+
+fn parse_youdao_source_from_type(pair: &str) -> Option<&'static str> {
+    let src = pair.split('2').next()?;
+    normalize_youdao_lang_tag(src)
+}
+
+/// Returns the DeepL REST v2 endpoint for an API key (`:fx` keys route to `api-free.deepl.com`).
+pub fn deepl_endpoint_for_key(api_key: &str) -> &'static str {
+    if api_key.trim().ends_with(":fx") {
+        "https://api-free.deepl.com/v2/translate"
+    } else {
+        "https://api.deepl.com/v2/translate"
+    }
+}
+
+/// Maps internal target language codes (`zh-CN`, `en`, `ja`, `ko`) to DeepL v2 `target_lang` codes.
+pub fn deepl_target_lang_code(target_lang: &str) -> &'static str {
+    match target_lang.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "zh-hans-cn" | "chinese" => "ZH",
+        "en" | "en-us" | "en_us" | "en-gb" | "english" => "EN",
+        "ja" | "jp" | "ja-jp" | "japanese" => "JA",
+        "ko" | "kr" | "ko-kr" | "korean" => "KO",
+        _ => "ZH",
+    }
+}
+
+/// Parses the JSON object returned by the official DeepL v2 `/v2/translate` endpoint.
+pub fn parse_deepl_response(body: &str, target_lang: &str) -> Result<TranslationResult, String> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("解析 DeepL 响应失败: {e}"))?;
+
+    if let Some(translations) = root.get("translations").and_then(|v| v.as_array()) {
+        let mut lines = Vec::new();
+        let mut source_lang: Option<String> = None;
+        for item in translations {
+            if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+                lines.push(text);
+            }
+            if source_lang.is_none() {
+                source_lang = item
+                    .get("detected_source_language")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase());
+            }
+        }
+        let translated = lines.join("\n").trim().to_string();
+        if !translated.is_empty() {
+            return Ok(TranslationResult {
+                source_lang: source_lang.unwrap_or_else(|| "auto".to_string()),
+                target_lang: target_lang.to_string(),
+                translated_text: translated,
+                engine: "DeepL".to_string(),
+            });
+        }
+    }
+
+    if let Some(msg) = root
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(format!("DeepL 接口错误: {msg}"));
+    }
+
+    Err("DeepL 响应缺少 translations 译文".to_string())
+}
+
 /// Parses an OpenAI-compatible `/chat/completions` JSON response.
 pub fn parse_openai_response(body: &str, target_lang: &str) -> Result<TranslationResult, String> {
     let root: Value =
@@ -1006,12 +1231,165 @@ fn translate_via_lingva(text: &str, target_lang: &str) -> Result<TranslationResu
     })
 }
 
-/// Translates `text` using either the user-configured OpenAI-compatible API or the zero-config
-/// public fallback chain (`Google POST -> MyMemory chunked -> Google clients5 POST -> Lingva`)
+fn youdao_le_param(text: &str, target_lang: &str) -> &'static str {
+    match target_lang {
+        "ja" => "ja",
+        "ko" => "ko",
+        _ => {
+            if text.chars().filter(|&c| is_kana(c)).count() >= 2 {
+                "ja"
+            } else if text.chars().filter(|&c| is_hangul(c)).count() >= 2 {
+                "ko"
+            } else {
+                "en"
+            }
+        }
+    }
+}
+
+fn translate_via_youdao_chunk(
+    text: &str,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
+    let le = youdao_le_param(text, target_lang);
+    let url = "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4";
+    let form_body = format!("le={le}&q={}", url_encode(text));
+    let (status, bytes) = http_request(
+        "POST",
+        url,
+        &[
+            (
+                "Content-Type",
+                "application/x-www-form-urlencoded; charset=utf-8",
+            ),
+            ("Accept", "application/json"),
+        ],
+        Some(form_body.as_bytes()),
+        PUBLIC_TIMEOUTS,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(format!("有道翻译返回 HTTP {status}"));
+    }
+    let body_str = String::from_utf8_lossy(&bytes);
+    parse_youdao_response(&body_str, target_lang)
+}
+
+fn translate_via_youdao(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
+    translate_chunked(text, YOUDAO_CHUNK_MAX_BYTES, |chunk| {
+        translate_via_youdao_chunk(chunk, target_lang)
+    })
+}
+
+fn translate_via_deepl_chunk(
+    text: &str,
+    api_key: &str,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err(
+            "未配置 DeepL API Key：请在 config.toml 中填写 deepl_api_key（支持免费版 :fx 密钥与专业版密钥）。"
+                .to_string(),
+        );
+    }
+    let endpoint = deepl_endpoint_for_key(key);
+    let target_code = deepl_target_lang_code(target_lang);
+    let payload = json!({
+        "text": [text],
+        "target_lang": target_code,
+    });
+    let body_bytes =
+        serde_json::to_vec(&payload).map_err(|e| format!("序列化 DeepL 请求 JSON 失败: {e}"))?;
+    let auth_header = format!("DeepL-Auth-Key {key}");
+    let (status, bytes) = http_request(
+        "POST",
+        endpoint,
+        &[
+            ("Authorization", auth_header.as_str()),
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Accept", "application/json"),
+        ],
+        Some(&body_bytes),
+        PUBLIC_TIMEOUTS,
+    )?;
+    let body_str = String::from_utf8_lossy(&bytes);
+    if !(200..300).contains(&status) {
+        if let Ok(root) = serde_json::from_str::<Value>(&body_str) {
+            if let Some(msg) = root
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Err(format!("DeepL 接口返回 HTTP {status}: {msg}"));
+            }
+        }
+        return Err(format!("DeepL 接口返回 HTTP {status}"));
+    }
+    parse_deepl_response(&body_str, target_lang)
+}
+
+fn translate_via_deepl(
+    text: &str,
+    api_key: &str,
+    target_lang: &str,
+) -> Result<TranslationResult, String> {
+    if api_key.trim().is_empty() {
+        return Err(
+            "未配置 DeepL API Key：请在 config.toml 中填写 deepl_api_key（支持免费版 :fx 密钥与专业版密钥）。"
+                .to_string(),
+        );
+    }
+    translate_chunked(text, DEEPL_CHUNK_MAX_BYTES, |chunk| {
+        translate_via_deepl_chunk(chunk, api_key, target_lang)
+    })
+}
+
+/// Resolves which engine route to use given `config` and an optional `engine_override`.
+///
+/// Explicit overrides/configs (`"google"`, `"youdao"`, `"mymemory"`, `"deepl"`, `"openai"`) are
+/// honored directly. `"auto"` (or unknown values) prefers OpenAI when `translate_api_url` is set,
+/// then DeepL when `deepl_api_key` is set, and otherwise returns `"auto"` for the public fallback chain.
+pub fn resolve_engine_choice(config: &AppConfig, engine_override: Option<&str>) -> &'static str {
+    let raw = engine_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| config.translate_engine.trim());
+
+    match raw.to_ascii_lowercase().as_str() {
+        "google" => "google",
+        "youdao" => "youdao",
+        "mymemory" => "mymemory",
+        "deepl" => "deepl",
+        "openai" => "openai",
+        _ => {
+            if !config.translate_api_url.trim().is_empty() {
+                "openai"
+            } else if !config.deepl_api_key.trim().is_empty() {
+                "deepl"
+            } else {
+                "auto"
+            }
+        }
+    }
+}
+
+/// Translates `text` using the configured translation engine (or automatic fallback chain)
 /// over native Windows WinHTTP.
 pub fn translate_text(
     text: &str,
     config: &AppConfig,
+    target_override: Option<&str>,
+) -> Result<TranslationResult, String> {
+    translate_text_with_engine(text, config, None, target_override)
+}
+
+/// Translates `text` with optional explicit `engine_override` (`"auto"`, `"google"`, `"youdao"`,
+/// `"mymemory"`, `"deepl"`, `"openai"`) and `target_override` (`"auto"`, `"zh-CN"`, `"en"`, `"ja"`, `"ko"`).
+pub fn translate_text_with_engine(
+    text: &str,
+    config: &AppConfig,
+    engine_override: Option<&str>,
     target_override: Option<&str>,
 ) -> Result<TranslationResult, String> {
     let trimmed = text.trim();
@@ -1025,43 +1403,65 @@ pub fn translate_text(
         .unwrap_or(&config.translate_target_lang);
     let target_lang = detect_target_lang(trimmed, configured_or_override);
 
-    if !config.translate_api_url.trim().is_empty() {
-        return translate_via_openai(
-            trimmed,
-            &config.translate_api_url,
-            &config.translate_api_key,
-            target_lang,
-        )
-        .map_err(|e| format!("自定义翻译服务失败：{e}"));
-    }
+    match resolve_engine_choice(config, engine_override) {
+        "openai" => {
+            if config.translate_api_url.trim().is_empty() {
+                return Err(
+                    "未配置 OpenAI 兼容接口地址：请在设置或 config.toml 中填写 translate_api_url。"
+                        .to_string(),
+                );
+            }
+            translate_via_openai(
+                trimmed,
+                &config.translate_api_url,
+                &config.translate_api_key,
+                target_lang,
+            )
+            .map_err(|e| format!("OpenAI 兼容翻译服务失败：{e}"))
+        }
+        "deepl" => translate_via_deepl(trimmed, &config.deepl_api_key, target_lang),
+        "google" => match translate_via_google(trimmed, target_lang) {
+            Ok(res) => Ok(res),
+            Err(primary_err) => translate_via_google_clients5(trimmed, target_lang)
+                .map_err(|fallback_err| format!("Google 翻译失败：{primary_err}；{fallback_err}")),
+        },
+        "youdao" => translate_via_youdao(trimmed, target_lang)
+            .map_err(|e| format!("有道翻译失败：{e}")),
+        "mymemory" => translate_via_mymemory(trimmed, target_lang)
+            .map_err(|e| format!("MyMemory 翻译失败：{e}")),
+        _ => {
+            let mut errors = Vec::new();
+            match translate_via_google(trimmed, target_lang) {
+                Ok(res) => return Ok(res),
+                Err(e) => errors.push(format!("Google: {e}")),
+            }
 
-    let mut errors = Vec::new();
-    match translate_via_google(trimmed, target_lang) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("Google: {e}")),
-    }
+            match translate_via_youdao(trimmed, target_lang) {
+                Ok(res) => return Ok(res),
+                Err(e) => errors.push(format!("有道翻译: {e}")),
+            }
 
-    // Try MyMemory next so users in China without proxy get immediate fallback after a single
-    // fast-fail connect timeout instead of waiting on a second Google host.
-    match translate_via_mymemory(trimmed, target_lang) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("MyMemory: {e}")),
-    }
+            match translate_via_mymemory(trimmed, target_lang) {
+                Ok(res) => return Ok(res),
+                Err(e) => errors.push(format!("MyMemory: {e}")),
+            }
 
-    match translate_via_google_clients5(trimmed, target_lang) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("Google(clients5): {e}")),
-    }
+            match translate_via_google_clients5(trimmed, target_lang) {
+                Ok(res) => return Ok(res),
+                Err(e) => errors.push(format!("Google(clients5): {e}")),
+            }
 
-    match translate_via_lingva(trimmed, target_lang) {
-        Ok(res) => return Ok(res),
-        Err(e) => errors.push(format!("Lingva: {e}")),
-    }
+            match translate_via_lingva(trimmed, target_lang) {
+                Ok(res) => return Ok(res),
+                Err(e) => errors.push(format!("Lingva: {e}")),
+            }
 
-    Err(format!(
-        "翻译失败：所有在线翻译服务均不可达（{}）。请检查网络或系统代理，或在 config.toml 中配置 translate_api_url。",
-        errors.join("；")
-    ))
+            Err(format!(
+                "翻译失败：所有在线翻译服务均不可达（{}）。请检查网络或系统代理，或在 config.toml 中配置 deepl_api_key / translate_api_url。",
+                errors.join("；")
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1270,6 +1670,123 @@ mod tests {
     }
 
     #[test]
+    fn parse_youdao_response_handles_fanyi_classic_and_single_word() {
+        let fanyi_json = r#"{"input":"This is a screenshot tool.","meta":{"guessLanguage":"eng"},"fanyi":{"type":"en2zh-CHS","tran":"这是一个截图工具。"}}"#;
+        let res = parse_youdao_response(fanyi_json, "zh-CN").expect("parse youdao fanyi");
+        assert_eq!(res.source_lang, "en");
+        assert_eq!(res.target_lang, "zh-CN");
+        assert_eq!(res.translated_text, "这是一个截图工具。");
+        assert_eq!(res.engine, "有道翻译");
+
+        let classic_json = r#"{"type":"ZH_CN2EN","errorCode":0,"translateResult":[[{"src":"第一行","tgt":"Line one"}],[{"src":"第二行","tgt":"Line two"}]]}"#;
+        let res2 = parse_youdao_response(classic_json, "en").expect("parse youdao classic");
+        assert_eq!(res2.source_lang, "zh-CN");
+        assert_eq!(res2.translated_text, "Line one\nLine two");
+        assert_eq!(res2.engine, "有道翻译");
+
+        let word_ec = r#"{"meta":{"guessLanguage":"eng"},"ec":{"web_trans":["你好","您好"]}}"#;
+        let res3 = parse_youdao_response(word_ec, "zh-CN").expect("parse youdao ec word");
+        assert_eq!(res3.source_lang, "en");
+        assert_eq!(res3.translated_text, "你好");
+
+        let word_ce = r##"{"meta":{"guessLanguage":"zh"},"ce":{"word":{"trs":[{"#text":"hello"}]}}}"##;
+        let res4 = parse_youdao_response(word_ce, "en").expect("parse youdao ce word");
+        assert_eq!(res4.source_lang, "zh-CN");
+        assert_eq!(res4.translated_text, "hello");
+
+        assert!(parse_youdao_response("{}", "zh-CN").is_err());
+        assert!(parse_youdao_response("<html>not json</html>", "zh-CN").is_err());
+    }
+
+    #[test]
+    fn deepl_endpoint_and_target_lang_mapping() {
+        assert_eq!(
+            deepl_endpoint_for_key("abcd-1234:fx"),
+            "https://api-free.deepl.com/v2/translate"
+        );
+        assert_eq!(
+            deepl_endpoint_for_key("  abcd-1234:fx  "),
+            "https://api-free.deepl.com/v2/translate"
+        );
+        assert_eq!(
+            deepl_endpoint_for_key("abcd-1234-pro"),
+            "https://api.deepl.com/v2/translate"
+        );
+
+        assert_eq!(deepl_target_lang_code("zh-CN"), "ZH");
+        assert_eq!(deepl_target_lang_code("zh"), "ZH");
+        assert_eq!(deepl_target_lang_code("en"), "EN");
+        assert_eq!(deepl_target_lang_code("ja"), "JA");
+        assert_eq!(deepl_target_lang_code("ko"), "KO");
+        assert_eq!(deepl_target_lang_code("unknown"), "ZH");
+    }
+
+    #[test]
+    fn parse_deepl_response_extracts_translations_and_errors() {
+        let ok_json = r#"{"translations":[{"detected_source_language":"EN","text":"你好，世界！"},{"detected_source_language":"EN","text":"第二行"}]}"#;
+        let res = parse_deepl_response(ok_json, "zh-CN").expect("parse deepl");
+        assert_eq!(res.source_lang, "en");
+        assert_eq!(res.target_lang, "zh-CN");
+        assert_eq!(res.translated_text, "你好，世界！\n第二行");
+        assert_eq!(res.engine, "DeepL");
+
+        let err_json = r#"{"message":"Authorization failed"}"#;
+        let err = parse_deepl_response(err_json, "zh-CN").unwrap_err();
+        assert!(err.contains("Authorization failed"));
+
+        assert!(parse_deepl_response("{}", "zh-CN").is_err());
+    }
+
+    #[test]
+    fn resolve_engine_choice_routes_explicit_and_auto_modes() {
+        let base = AppConfig::default();
+        assert_eq!(resolve_engine_choice(&base, None), "auto");
+        assert_eq!(resolve_engine_choice(&base, Some("google")), "google");
+        assert_eq!(resolve_engine_choice(&base, Some("YOUDAO")), "youdao");
+        assert_eq!(resolve_engine_choice(&base, Some("mymemory")), "mymemory");
+        assert_eq!(resolve_engine_choice(&base, Some("deepl")), "deepl");
+        assert_eq!(resolve_engine_choice(&base, Some("openai")), "openai");
+
+        // Config engine is honored when override is None or empty.
+        let cfg_youdao = AppConfig {
+            translate_engine: "youdao".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_engine_choice(&cfg_youdao, None), "youdao");
+        assert_eq!(resolve_engine_choice(&cfg_youdao, Some("  ")), "youdao");
+        assert_eq!(resolve_engine_choice(&cfg_youdao, Some("google")), "google");
+
+        // Auto prefers OpenAI > DeepL > public fallback chain.
+        let cfg_deepl = AppConfig {
+            deepl_api_key: "key:fx".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_engine_choice(&cfg_deepl, None), "deepl");
+        assert_eq!(resolve_engine_choice(&cfg_deepl, Some("auto")), "deepl");
+        assert_eq!(resolve_engine_choice(&cfg_deepl, Some("youdao")), "youdao");
+
+        let cfg_both = AppConfig {
+            translate_api_url: "https://api.example.com/v1".to_string(),
+            deepl_api_key: "key:fx".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_engine_choice(&cfg_both, None), "openai");
+        assert_eq!(resolve_engine_choice(&cfg_both, Some("unknown")), "openai");
+    }
+
+    #[test]
+    fn translate_text_with_engine_returns_clear_hints_when_keys_missing() {
+        let cfg = AppConfig::default();
+        let deepl_err = translate_text_with_engine("Hello", &cfg, Some("deepl"), Some("zh-CN"))
+            .unwrap_err();
+        assert!(deepl_err.contains("deepl_api_key"));
+
+        let openai_err = translate_text_with_engine("Hello", &cfg, Some("openai"), Some("zh-CN"))
+            .unwrap_err();
+        assert!(openai_err.contains("translate_api_url"));
+    }
+
+    #[test]
     fn translate_text_rejects_empty_input() {
         let cfg = AppConfig::default();
         assert!(translate_text("   \n\t ", &cfg, None).is_err());
@@ -1297,6 +1814,35 @@ mod tests {
         );
         assert_eq!(zh_to_en.target_lang, "en");
         assert!(zh_to_en.translated_text.is_ascii() || !zh_to_en.translated_text.is_empty());
+
+        // Verify Youdao works live for EN->ZH, ZH->EN, and ZH->JA.
+        let yd_zh = translate_text_with_engine(
+            "Hello, world!\nThis is a screenshot tool.",
+            &cfg,
+            Some("youdao"),
+            Some("zh-CN"),
+        )
+        .expect("live youdao en->zh failed");
+        println!(
+            "[live youdao en->zh] engine={} => {:?}",
+            yd_zh.engine, yd_zh.translated_text
+        );
+        assert_eq!(yd_zh.engine, "有道翻译");
+        assert!(!yd_zh.translated_text.is_empty());
+
+        let yd_en = translate_text_with_engine(
+            "这是一个截图工具",
+            &cfg,
+            Some("youdao"),
+            Some("en"),
+        )
+        .expect("live youdao zh->en failed");
+        println!(
+            "[live youdao zh->en] engine={} => {:?}",
+            yd_en.engine, yd_en.translated_text
+        );
+        assert_eq!(yd_en.engine, "有道翻译");
+        assert!(!yd_en.translated_text.is_empty());
 
         // Verify MyMemory chunking works live even when input exceeds MyMemory's 500-char limit.
         let long_en = "This is paragraph one of a long OCR capture for testing chunked translation.\n"

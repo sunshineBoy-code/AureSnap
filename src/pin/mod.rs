@@ -1,10 +1,11 @@
 //! Always-on-top floating pinned screenshot windows rendered with Direct2D.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::{Mutex, Once, OnceLock};
 
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -32,8 +33,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, GdiFlush, InvalidateRect, SelectObject, SetBkMode, SetTextColor,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+    DrawTextW, EndPaint, GdiFlush, InvalidateRect, ScreenToClient, SelectObject, SetBkMode,
+    SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_EDITCONTROL, DT_EXPANDTABS,
     DT_LEFT, DT_NOPREFIX, DT_TOP, DT_WORDBREAK, FF_SWISS, FW_NORMAL, HBITMAP, HDC, HFONT, HGDIOBJ,
     OUT_TT_PRECIS, PAINTSTRUCT, TRANSPARENT,
@@ -45,26 +46,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW,
-    RegisterClassExW, SendMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_DROPSHADOW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, IDC_SIZEALL, LWA_ALPHA, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TPM_TOPALIGN, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, GWL_EXSTYLE, HTCLIENT, HWND_TOPMOST, IDC_IBEAM, IDC_SIZEALL, LWA_ALPHA,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{self, AppConfig};
+use crate::ocr::{self, OcrLineBox};
 use crate::platform::{clipboard, tray};
 use crate::types::CapturedImage;
 
 const PIN_WINDOW_CLASS: PCWSTR = w!("JietuPinWindowClass");
 
 const WM_PIN_SET_CLICKTHROUGH: u32 = WM_APP + 201;
+const WM_PIN_OCR_READY: u32 = WM_APP + 202;
 
 const IDM_PIN_COPY: u32 = 2001;
 const IDM_PIN_SAVE: u32 = 2002;
@@ -75,6 +79,14 @@ const IDM_PIN_CLOSE_ALL: u32 = 2006;
 const IDM_PIN_COLLAPSE: u32 = 2007;
 const IDM_PIN_OCR: u32 = 2008;
 const IDM_PIN_TRANSLATE: u32 = 2009;
+const IDM_PIN_COPY_SELECTED_TEXT: u32 = 2010;
+const IDM_PIN_TRANSLATE_SELECTED_TEXT: u32 = 2011;
+
+static PIN_OCR_RESULTS: OnceLock<Mutex<HashMap<isize, Vec<OcrLineBox>>>> = OnceLock::new();
+
+fn pin_ocr_store() -> &'static Mutex<HashMap<isize, Vec<OcrLineBox>>> {
+    PIN_OCR_RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 const HUD_TIMER_ID: usize = 1;
 const HUD_DURATION_MS: u32 = 900;
@@ -168,6 +180,8 @@ impl PinManager {
 
         let width = (img.width as i32).max(MIN_WINDOW_DIM);
         let height = (img.height as i32).max(MIN_WINDOW_DIM);
+        let ocr_img = img.clone();
+        let ocr_lang = config.ocr_language.clone();
 
         let state = Box::new(RefCell::new(PinWindowState {
             hwnd: HWND::default(),
@@ -181,9 +195,15 @@ impl PinManager {
             border_brush: None,
             hud_bg_brush: None,
             hud_text_brush: None,
+            sel_highlight_brush: None,
             hud_text_format: None,
             hud_text: None,
             image: img,
+            ocr_lines: Vec::new(),
+            selecting_text: false,
+            text_sel_start: None,
+            text_sel_end: None,
+            selected_text: String::new(),
             scale: 1.0,
             opacity: 1.0,
             rotation_quarters: 0,
@@ -248,6 +268,28 @@ impl PinManager {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(hwnd, None, false);
         }
+
+        // Spawn lightweight background OCR so Live Text selection becomes ready without lag.
+        let hwnd_raw = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            if let Ok(result) = ocr::recognize_image_detailed(&ocr_img, &ocr_lang) {
+                if !result.lines.is_empty() {
+                    let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                    if unsafe { IsWindow(target).as_bool() } {
+                        if let Ok(mut map) = pin_ocr_store().lock() {
+                            map.insert(hwnd_raw, result.lines);
+                        }
+                        if unsafe { IsWindow(target).as_bool() } {
+                            let _ = unsafe {
+                                PostMessageW(target, WM_PIN_OCR_READY, WPARAM(0), LPARAM(0))
+                            };
+                        } else if let Ok(mut map) = pin_ocr_store().lock() {
+                            map.remove(&hwnd_raw);
+                        }
+                    }
+                }
+            }
+        });
 
         Ok(())
     }
@@ -321,9 +363,15 @@ struct PinWindowState {
     border_brush: Option<ID2D1SolidColorBrush>,
     hud_bg_brush: Option<ID2D1SolidColorBrush>,
     hud_text_brush: Option<ID2D1SolidColorBrush>,
+    sel_highlight_brush: Option<ID2D1SolidColorBrush>,
     hud_text_format: Option<IDWriteTextFormat>,
     hud_text: Option<String>,
     image: CapturedImage,
+    ocr_lines: Vec<OcrLineBox>,
+    selecting_text: bool,
+    text_sel_start: Option<(f32, f32)>,
+    text_sel_end: Option<(f32, f32)>,
+    selected_text: String,
     scale: f32,
     opacity: f32,
     rotation_quarters: u8,
@@ -369,7 +417,48 @@ impl PinWindowState {
         }
     }
 
+    fn live_text_active(&self) -> bool {
+        self.rotation_quarters == 0
+            && !self.flip_h
+            && !self.flip_v
+            && !self.collapsed
+            && !self.ocr_lines.is_empty()
+    }
+
+    fn client_to_image(&self, client_x: i32, client_y: i32) -> (f32, f32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let cw = (rc.right - rc.left).max(1) as f32;
+        let ch = (rc.bottom - rc.top).max(1) as f32;
+        let sx = cw / (self.image.width.max(1) as f32);
+        let sy = ch / (self.image.height.max(1) as f32);
+        (client_x as f32 / sx, client_y as f32 / sy)
+    }
+
+    fn hit_test_ocr_line(&self, img_x: f32, img_y: f32) -> bool {
+        if !self.live_text_active() {
+            return false;
+        }
+        const PAD: f32 = 2.0;
+        self.ocr_lines.iter().any(|line| {
+            img_x >= line.x - PAD
+                && img_x <= line.x + line.w + PAD
+                && img_y >= line.y - PAD
+                && img_y <= line.y + line.h + PAD
+        })
+    }
+
+    fn clear_text_selection(&mut self) {
+        self.selecting_text = false;
+        self.text_sel_start = None;
+        self.text_sel_end = None;
+        self.selected_text.clear();
+    }
+
     fn toggle_collapse_state(&mut self) -> (i32, i32, i32, i32) {
+        self.clear_text_selection();
         if self.collapsed {
             self.collapsed = false;
             self.scale = self.pre_collapse_scale.clamp(MIN_SCALE, MAX_SCALE);
@@ -390,6 +479,7 @@ impl PinWindowState {
         self.border_brush = None;
         self.hud_bg_brush = None;
         self.hud_text_brush = None;
+        self.sel_highlight_brush = None;
         self.render_target = None;
     }
 
@@ -419,6 +509,7 @@ impl PinWindowState {
             && self.border_brush.is_some()
             && self.hud_bg_brush.is_some()
             && self.hud_text_brush.is_some()
+            && self.sel_highlight_brush.is_some()
         {
             return Ok(());
         }
@@ -517,11 +608,21 @@ impl PinWindowState {
         let hud_text_brush = unsafe { rt.CreateSolidColorBrush(&hud_text_color, None) }
             .map_err(|e| format!("CreateSolidColorBrush (hud text) failed: {e}"))?;
 
+        let sel_highlight_color = D2D1_COLOR_F {
+            r: 56.0 / 255.0,
+            g: 189.0 / 255.0,
+            b: 248.0 / 255.0,
+            a: 0.36,
+        };
+        let sel_highlight_brush = unsafe { rt.CreateSolidColorBrush(&sel_highlight_color, None) }
+            .map_err(|e| format!("CreateSolidColorBrush (sel highlight) failed: {e}"))?;
+
         self.render_target = Some(rt);
         self.bitmap = Some(bitmap);
         self.border_brush = Some(border_brush);
         self.hud_bg_brush = Some(hud_bg_brush);
         self.hud_text_brush = Some(hud_text_brush);
+        self.sel_highlight_brush = Some(sel_highlight_brush);
         Ok(())
     }
 
@@ -623,9 +724,32 @@ impl PinWindowState {
                 None,
             );
 
-            // Reset transform and draw a crisp cyan/slate accent border.
+            // Reset transform, draw Live Text selection highlights, and draw accent border.
             let identity = Matrix3x2::identity();
             rt.SetTransform(&identity);
+
+            if self.live_text_active() && !self.selected_text.is_empty() {
+                if let (Some(start), Some(end), Some(sel_brush)) = (
+                    self.text_sel_start,
+                    self.text_sel_end,
+                    self.sel_highlight_brush.as_ref(),
+                ) {
+                    for line in &self.ocr_lines {
+                        for word in &line.words {
+                            if ocr::word_intersects_selection(word, start, end) {
+                                let wrect = D2D_RECT_F {
+                                    left: word.x * sx,
+                                    top: word.y * sy,
+                                    right: (word.x + word.w) * sx,
+                                    bottom: (word.y + word.h) * sy,
+                                };
+                                rt.FillRectangle(&wrect, sel_brush);
+                            }
+                        }
+                    }
+                }
+            }
+
             border_brush.SetColor(&border_color);
             let inset = border_width * 0.5;
             let border_rect = D2D_RECT_F {
@@ -737,6 +861,7 @@ impl PinWindowState {
     }
 
     fn reset_transform_state(&mut self) -> (i32, i32, i32, i32) {
+        self.clear_text_selection();
         self.collapsed = false;
         self.scale = 1.0;
         self.pre_collapse_scale = 1.0;
@@ -861,7 +986,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
-    let (click_through, collapsed, copy_hk, save_hk, ocr_hk, translate_hk) = cell
+    let (click_through, collapsed, copy_hk, save_hk, ocr_hk, translate_hk, selected_text) = cell
         .try_borrow()
         .map(|s| {
             (
@@ -871,6 +996,7 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
                 s.config.overlay_save_hotkey.clone(),
                 s.config.ocr_hotkey.clone(),
                 s.config.translate_hotkey.clone(),
+                s.selected_text.clone(),
             )
         })
         .unwrap_or_else(|_| {
@@ -882,6 +1008,7 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
                 def.overlay_save_hotkey,
                 def.ocr_hotkey,
                 def.translate_hotkey,
+                String::new(),
             )
         });
 
@@ -894,6 +1021,21 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
+        if !selected_text.is_empty() {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                IDM_PIN_COPY_SELECTED_TEXT as usize,
+                w!("复制选中文字"),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                IDM_PIN_TRANSLATE_SELECTED_TEXT as usize,
+                w!("翻译选中文字"),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
@@ -980,6 +1122,34 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
     };
 
     match cmd {
+        IDM_PIN_COPY_SELECTED_TEXT => {
+            if !selected_text.is_empty() {
+                let _ = clipboard::copy_text_to_clipboard(&selected_text);
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.show_hud("已复制选中文字");
+                }
+            }
+        }
+        IDM_PIN_TRANSLATE_SELECTED_TEXT => {
+            if !selected_text.is_empty() {
+                let owner_and_cfg = cell.try_borrow().ok().map(|state| {
+                    let owner = if state.owner_hwnd.is_invalid() {
+                        hwnd
+                    } else {
+                        state.owner_hwnd
+                    };
+                    (owner, state.config.clone())
+                });
+                if let Some((owner_hwnd, cfg)) = owner_and_cfg {
+                    crate::ui::result_window::show_ocr_result_window(
+                        owner_hwnd,
+                        selected_text,
+                        true,
+                        cfg,
+                    );
+                }
+            }
+        }
         IDM_PIN_COPY => {
             pin_copy_to_clipboard(cell);
             if let Ok(mut state) = cell.try_borrow_mut() {
@@ -1135,6 +1305,9 @@ unsafe extern "system" fn pin_wnd_proc(
     }
 
     if msg == WM_NCDESTROY {
+        if let Ok(mut map) = pin_ocr_store().lock() {
+            map.remove(&(hwnd.0 as isize));
+        }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let mut state = Box::from_raw(state_ptr as *mut RefCell<PinWindowState>).into_inner();
         state.discard_device_resources();
@@ -1165,21 +1338,98 @@ unsafe extern "system" fn pin_wnd_proc(
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let hit_test = (lparam.0 & 0xFFFF) as u32;
+            if hit_test == HTCLIENT {
+                let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let mut pt = POINT::default();
+                let over_text = if GetCursorPos(&mut pt).is_ok()
+                    && ScreenToClient(hwnd, &mut pt).as_bool()
+                {
+                    cell.try_borrow()
+                        .ok()
+                        .map(|s| {
+                            if s.selecting_text {
+                                true
+                            } else if !alt_down {
+                                let (ix, iy) = s.client_to_image(pt.x, pt.y);
+                                s.hit_test_ocr_line(ix, iy)
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                let cursor_id = if over_text { IDC_IBEAM } else { IDC_SIZEALL };
+                if let Ok(cursor) = LoadCursorW(None, cursor_id) {
+                    SetCursor(cursor);
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_LBUTTONDOWN => {
             let _ = SetFocus(hwnd);
-            let _ = SetCapture(hwnd);
-            let mut pt = POINT::default();
-            let mut rect = RECT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = GetWindowRect(hwnd, &mut rect);
+            let client_x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+            let client_y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+
+            let mut needs_redraw = false;
+
             if let Ok(mut state) = cell.try_borrow_mut() {
-                state.dragging = true;
-                state.drag_offset_x = pt.x - rect.left;
-                state.drag_offset_y = pt.y - rect.top;
+                let (ix, iy) = state.client_to_image(client_x, client_y);
+                if !alt_down && state.hit_test_ocr_line(ix, iy) {
+                    state.dragging = false;
+                    state.selecting_text = true;
+                    state.text_sel_start = Some((ix, iy));
+                    state.text_sel_end = Some((ix, iy));
+                    state.selected_text.clear();
+                    needs_redraw = true;
+                } else {
+                    if !state.selected_text.is_empty() || state.text_sel_start.is_some() {
+                        state.clear_text_selection();
+                        needs_redraw = true;
+                    }
+                    let mut pt = POINT::default();
+                    let mut rect = RECT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = GetWindowRect(hwnd, &mut rect);
+                    state.dragging = true;
+                    state.drag_offset_x = pt.x - rect.left;
+                    state.drag_offset_y = pt.y - rect.top;
+                }
+            }
+
+            let _ = SetCapture(hwnd);
+            if needs_redraw {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let mut handled_text_sel = false;
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if state.selecting_text {
+                    let client_x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let client_y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    let (raw_ix, raw_iy) = state.client_to_image(client_x, client_y);
+                    let ix = raw_ix.clamp(0.0, state.image.width as f32);
+                    let iy = raw_iy.clamp(0.0, state.image.height as f32);
+                    state.text_sel_end = Some((ix, iy));
+                    if let Some(start) = state.text_sel_start {
+                        state.selected_text =
+                            ocr::extract_selected_text(&state.ocr_lines, start, (ix, iy));
+                    }
+                    handled_text_sel = true;
+                }
+            }
+            if handled_text_sel {
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+
             let drag_offset = cell
                 .try_borrow()
                 .ok()
@@ -1202,21 +1452,35 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let was_dragging = if let Ok(mut state) = cell.try_borrow_mut() {
-                let d = state.dragging;
-                state.dragging = false;
-                d
+            let (release_capture, needs_redraw) = if let Ok(mut state) = cell.try_borrow_mut() {
+                if state.selecting_text {
+                    state.selecting_text = false;
+                    if state.selected_text.is_empty() {
+                        state.text_sel_start = None;
+                        state.text_sel_end = None;
+                    }
+                    (true, true)
+                } else if state.dragging {
+                    state.dragging = false;
+                    (true, false)
+                } else {
+                    (false, false)
+                }
             } else {
-                false
+                (false, false)
             };
-            if was_dragging {
+            if release_capture {
                 let _ = ReleaseCapture();
+            }
+            if needs_redraw {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.dragging = false;
+                state.selecting_text = false;
             }
             LRESULT(0)
         }
@@ -1327,7 +1591,21 @@ unsafe extern "system" fn pin_wnd_proc(
             let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
 
             if vk == VK_ESCAPE.0 as u32 {
-                let _ = DestroyWindow(hwnd);
+                let cleared_selection = if let Ok(mut state) = cell.try_borrow_mut() {
+                    if !state.selected_text.is_empty() || state.text_sel_start.is_some() {
+                        state.clear_text_selection();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if cleared_selection {
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
                 return LRESULT(0);
             }
 
@@ -1337,14 +1615,28 @@ unsafe extern "system" fn pin_wnd_proc(
                     s.config.overlay_save_hotkey.clone(),
                     s.config.ocr_hotkey.clone(),
                     s.config.translate_hotkey.clone(),
+                    s.selected_text.clone(),
                 )
             });
 
-            if let Some((copy_hk, save_hk, ocr_hk, translate_hk)) = hotkeys {
-                if config::matches_hotkey(&copy_hk, vk, ctrl_down, shift_down, alt_down) {
-                    pin_copy_to_clipboard(cell);
-                    if let Ok(mut state) = cell.try_borrow_mut() {
-                        state.show_hud("已复制");
+            if let Some((copy_hk, save_hk, ocr_hk, translate_hk, selected_text)) = hotkeys {
+                let is_copy = config::matches_hotkey(&copy_hk, vk, ctrl_down, shift_down, alt_down)
+                    || (!selected_text.is_empty()
+                        && ctrl_down
+                        && !shift_down
+                        && !alt_down
+                        && vk == 0x43);
+                if is_copy {
+                    if !selected_text.is_empty() {
+                        let _ = clipboard::copy_text_to_clipboard(&selected_text);
+                        if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.show_hud("已复制选中文字");
+                        }
+                    } else {
+                        pin_copy_to_clipboard(cell);
+                        if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.show_hud("已复制");
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -1367,6 +1659,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     0x52 => {
                         // 'R' — rotate 90° CW
                         let bounds = if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.clear_text_selection();
                             state.rotation_quarters = (state.rotation_quarters + 1) % 4;
                             let deg = (state.rotation_quarters as u32) * 90;
                             state.show_hud(format!("旋转 {deg}°"));
@@ -1386,6 +1679,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     0x48 => {
                         // 'H' — flip horizontal
                         if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.clear_text_selection();
                             state.flip_h = !state.flip_h;
                             let label = if state.flip_h {
                                 "水平翻转"
@@ -1399,6 +1693,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     0x56 => {
                         // 'V' — flip vertical
                         if let Ok(mut state) = cell.try_borrow_mut() {
+                            state.clear_text_selection();
                             state.flip_v = !state.flip_v;
                             let label = if state.flip_v {
                                 "垂直翻转"
@@ -1428,6 +1723,18 @@ unsafe extern "system" fn pin_wnd_proc(
         }
         WM_PIN_SET_CLICKTHROUGH => {
             apply_click_through(hwnd, cell, wparam.0 != 0);
+            LRESULT(0)
+        }
+        WM_PIN_OCR_READY => {
+            let lines = pin_ocr_store()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(hwnd.0 as isize)));
+            if let Some(lines) = lines {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.ocr_lines = lines;
+                }
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
