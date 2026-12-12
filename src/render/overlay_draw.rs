@@ -20,6 +20,7 @@ use crate::annotation::{
     highlighter_width, AnnotationDoc, AnnotationItem, AnnotationKind, AnnotationTool,
     HIGHLIGHTER_ALPHA,
 };
+use crate::config::AppConfig;
 use crate::render::d2d::{point_f_to_d2d, rect_f, rect_i_to_d2d, to_wide, D2DRenderer};
 use crate::types::{CapturedImage, ColorRgba, PointF, PointI, RectI};
 
@@ -119,7 +120,7 @@ pub struct ToolbarButton {
     pub label: &'static str,
 }
 
-/// Returns the localized Chinese hover tooltip label for a toolbar action.
+/// Returns the localized Chinese hover tooltip label for a toolbar action using default hotkeys.
 pub fn toolbar_tooltip_text(action: ToolbarAction) -> &'static str {
     match action {
         ToolbarAction::Tool(AnnotationTool::Rect) => "矩形",
@@ -141,9 +142,30 @@ pub fn toolbar_tooltip_text(action: ToolbarAction) -> &'static str {
         ToolbarAction::ScrollCapture => "滚动长截图 (L)",
         ToolbarAction::Save => "保存 (Ctrl+S)",
         ToolbarAction::Pin => "贴图 (Ctrl+T)",
-        ToolbarAction::Copy => "复制 (Enter)",
+        ToolbarAction::Copy => "复制 (Ctrl+C)",
         ToolbarAction::Close => "取消 (Esc)",
     }
+}
+
+/// Returns the localized Chinese hover tooltip label for a toolbar action with
+/// dynamically formatted user-configured hotkeys from `config`.
+pub fn toolbar_tooltip_text_with_config(action: ToolbarAction, config: &AppConfig) -> String {
+    match action {
+        ToolbarAction::Undo => format!("撤销 ({})", config.undo_hotkey),
+        ToolbarAction::Redo => format!("重做 ({})", config.redo_hotkey),
+        ToolbarAction::Ocr => format!("OCR 文字识别 ({})", config.ocr_hotkey),
+        ToolbarAction::Translate => format!("OCR 并翻译 ({})", config.translate_hotkey),
+        ToolbarAction::ScrollCapture => format!("滚动长截图 ({})", config.overlay_scroll_hotkey),
+        ToolbarAction::Save => format!("保存 ({})", config.overlay_save_hotkey),
+        ToolbarAction::Pin => format!("贴图 ({})", config.overlay_pin_hotkey),
+        ToolbarAction::Copy => format!("复制 ({})", config.overlay_copy_hotkey),
+        _ => toolbar_tooltip_text(action).to_string(),
+    }
+}
+
+/// Formats the magnifier loupe shortcut hint using the configured color-copy hotkey.
+pub fn magnifier_hint_text(config: &AppConfig) -> String {
+    format!("[{}] 复制色值  [Shift] 切换格式", config.copy_color_hotkey)
 }
 
 /// Computes the horizontally-centered top banner rectangle clamped to `screen_bounds`.
@@ -454,6 +476,7 @@ impl MagnifierLayout {
 pub struct OverlayRenderState<'a> {
     pub screen: &'a CapturedImage,
     pub bg_bitmap: &'a ID2D1Bitmap,
+    pub config: &'a AppConfig,
     pub hover_rect: Option<RectI>,
     pub selection: Option<RectI>,
     pub cursor: PointI,
@@ -1132,7 +1155,7 @@ unsafe fn draw_toolbar(
     // Hover tooltip pill above (or below) the hovered toolbar button.
     if let Some(hovered_action) = state.hovered_button {
         if let Some(btn) = toolbar.buttons.iter().find(|b| b.action == hovered_action) {
-            draw_toolbar_tooltip(renderer, btn, toolbar.bounds, screen_bounds);
+            draw_toolbar_tooltip(renderer, btn, toolbar.bounds, screen_bounds, state.config);
         }
     }
 }
@@ -1142,9 +1165,10 @@ unsafe fn draw_toolbar_tooltip(
     btn: &ToolbarButton,
     toolbar_bounds: RectI,
     screen_bounds: RectI,
+    config: &AppConfig,
 ) {
-    let label = toolbar_tooltip_text(btn.action);
-    let (tw, _th) = renderer.measure_text(label, &renderer.ui_tooltip_format, 240.0, 24.0);
+    let label = toolbar_tooltip_text_with_config(btn.action, config);
+    let (tw, _th) = renderer.measure_text(&label, &renderer.ui_tooltip_format, 240.0, 24.0);
     let pill_w = (tw.ceil() as i32 + 16).max(38);
     let pill_h = 22i32;
     let pill_rect = compute_tooltip_rect(btn.rect, toolbar_bounds, pill_w, pill_h, screen_bounds);
@@ -1161,7 +1185,7 @@ unsafe fn draw_toolbar_tooltip(
         .rt
         .DrawRoundedRectangle(&rr, &renderer.brush, 1.0, None);
 
-    let wide = to_wide(label);
+    let wide = to_wide(&label);
     renderer.set_brush_rgba(0.97, 0.98, 1.0, 1.0);
     renderer.rt.DrawText(
         &wide,
@@ -1946,7 +1970,8 @@ unsafe fn draw_magnifier(
     );
 
     // Shortcut hint
-    let hint_wide = to_wide("[C] 复制色值  [Shift] 切换格式");
+    let hint_text = magnifier_hint_text(state.config);
+    let hint_wide = to_wide(&hint_text);
     renderer.set_brush_rgba(0.72, 0.74, 0.78, 0.95);
     renderer.rt.DrawText(
         &hint_wide,
@@ -2118,8 +2143,57 @@ mod tests {
         );
         assert_eq!(toolbar_tooltip_text(ToolbarAction::Save), "保存 (Ctrl+S)");
         assert_eq!(toolbar_tooltip_text(ToolbarAction::Pin), "贴图 (Ctrl+T)");
-        assert_eq!(toolbar_tooltip_text(ToolbarAction::Copy), "复制 (Enter)");
+        assert_eq!(toolbar_tooltip_text(ToolbarAction::Copy), "复制 (Ctrl+C)");
         assert_eq!(toolbar_tooltip_text(ToolbarAction::Close), "取消 (Esc)");
+
+        let custom = AppConfig {
+            ocr_hotkey: "Alt+O".to_string(),
+            translate_hotkey: "Alt+T".to_string(),
+            overlay_scroll_hotkey: "Alt+L".to_string(),
+            copy_color_hotkey: "Alt+C".to_string(),
+            overlay_copy_hotkey: "Ctrl+Shift+C".to_string(),
+            overlay_save_hotkey: "Ctrl+Shift+S".to_string(),
+            overlay_pin_hotkey: "Ctrl+P".to_string(),
+            undo_hotkey: "Ctrl+U".to_string(),
+            redo_hotkey: "Ctrl+R".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            toolbar_tooltip_text_with_config(ToolbarAction::Ocr, &custom),
+            "OCR 文字识别 (Alt+O)"
+        );
+        assert_eq!(
+            toolbar_tooltip_text_with_config(ToolbarAction::Translate, &custom),
+            "OCR 并翻译 (Alt+T)"
+        );
+        assert_eq!(
+            toolbar_tooltip_text_with_config(ToolbarAction::ScrollCapture, &custom),
+            "滚动长截图 (Alt+L)"
+        );
+        assert_eq!(
+            toolbar_tooltip_text_with_config(ToolbarAction::Copy, &custom),
+            "复制 (Ctrl+Shift+C)"
+        );
+        assert_eq!(
+            toolbar_tooltip_text_with_config(ToolbarAction::Save, &custom),
+            "保存 (Ctrl+Shift+S)"
+        );
+        assert_eq!(
+            toolbar_tooltip_text_with_config(ToolbarAction::Pin, &custom),
+            "贴图 (Ctrl+P)"
+        );
+        assert_eq!(
+            toolbar_tooltip_text_with_config(ToolbarAction::Undo, &custom),
+            "撤销 (Ctrl+U)"
+        );
+        assert_eq!(
+            toolbar_tooltip_text_with_config(ToolbarAction::Redo, &custom),
+            "重做 (Ctrl+R)"
+        );
+        assert_eq!(
+            magnifier_hint_text(&custom),
+            "[Alt+C] 复制色值  [Shift] 切换格式"
+        );
 
         // Verify the 3 new smart-action buttons exist and are hit-testable
         for expected in [

@@ -40,7 +40,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_NUMPAD0, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_NUMPAD0,
+    VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -52,11 +53,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TPM_TOPALIGN, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
-use crate::config::AppConfig;
+use crate::config::{self, AppConfig};
 use crate::platform::{clipboard, tray};
 use crate::types::CapturedImage;
 
@@ -854,11 +856,39 @@ fn pin_close_all(cell: &RefCell<PinWindowState>) {
     }
 }
 
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
-    let (click_through, collapsed) = cell
+    let (click_through, collapsed, copy_hk, save_hk, ocr_hk, translate_hk) = cell
         .try_borrow()
-        .map(|s| (s.click_through, s.collapsed))
-        .unwrap_or((false, false));
+        .map(|s| {
+            (
+                s.click_through,
+                s.collapsed,
+                s.config.overlay_copy_hotkey.clone(),
+                s.config.overlay_save_hotkey.clone(),
+                s.config.ocr_hotkey.clone(),
+                s.config.translate_hotkey.clone(),
+            )
+        })
+        .unwrap_or_else(|_| {
+            let def = AppConfig::default();
+            (
+                false,
+                false,
+                def.overlay_copy_hotkey,
+                def.overlay_save_hotkey,
+                def.ocr_hotkey,
+                def.translate_hotkey,
+            )
+        });
+
+    let copy_label = to_wide_null(&format!("复制图片 ({copy_hk})"));
+    let save_label = to_wide_null(&format!("另存为... ({save_hk})"));
+    let ocr_label = to_wide_null(&format!("OCR 提取文字 ({ocr_hk})"));
+    let translate_label = to_wide_null(&format!("OCR 并翻译 ({translate_hk})"));
 
     let cmd = unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
@@ -868,26 +898,26 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
             hmenu,
             MF_STRING,
             IDM_PIN_COPY as usize,
-            w!("复制图片 (Ctrl+C)"),
+            PCWSTR(copy_label.as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_PIN_SAVE as usize,
-            w!("另存为... (Ctrl+S)"),
+            PCWSTR(save_label.as_ptr()),
         );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_PIN_OCR as usize,
-            w!("OCR 提取文字 (O)"),
+            PCWSTR(ocr_label.as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_PIN_TRANSLATE as usize,
-            w!("OCR 并翻译 (T)"),
+            PCWSTR(translate_label.as_ptr()),
         );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
@@ -1290,44 +1320,50 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u32;
             let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+            let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
 
             if vk == VK_ESCAPE.0 as u32 {
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
 
-            if ctrl_down {
-                match vk {
-                    0x43 => {
-                        // Ctrl+C
-                        pin_copy_to_clipboard(cell);
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            state.show_hud("已复制");
-                        }
-                        return LRESULT(0);
+            let hotkeys = cell.try_borrow().ok().map(|s| {
+                (
+                    s.config.overlay_copy_hotkey.clone(),
+                    s.config.overlay_save_hotkey.clone(),
+                    s.config.ocr_hotkey.clone(),
+                    s.config.translate_hotkey.clone(),
+                )
+            });
+
+            if let Some((copy_hk, save_hk, ocr_hk, translate_hk)) = hotkeys {
+                if config::matches_hotkey(&copy_hk, vk, ctrl_down, shift_down, alt_down) {
+                    pin_copy_to_clipboard(cell);
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.show_hud("已复制");
                     }
-                    0x53 => {
-                        // Ctrl+S
-                        pin_save_as(hwnd, cell);
-                        return LRESULT(0);
-                    }
-                    _ => {}
+                    return LRESULT(0);
                 }
-            } else {
+                if config::matches_hotkey(&save_hk, vk, ctrl_down, shift_down, alt_down) {
+                    pin_save_as(hwnd, cell);
+                    return LRESULT(0);
+                }
+                if config::matches_hotkey(&ocr_hk, vk, ctrl_down, shift_down, alt_down) {
+                    pin_run_ocr(hwnd, cell, false);
+                    return LRESULT(0);
+                }
+                if config::matches_hotkey(&translate_hk, vk, ctrl_down, shift_down, alt_down) {
+                    pin_run_ocr(hwnd, cell, true);
+                    return LRESULT(0);
+                }
+            }
+
+            if !ctrl_down && !alt_down {
                 match vk {
-                    0x4F => {
-                        // 'O' — OCR extract text
-                        pin_run_ocr(hwnd, cell, false);
-                        return LRESULT(0);
-                    }
-                    0x54 => {
-                        // 'T' — OCR & translate
-                        pin_run_ocr(hwnd, cell, true);
-                        return LRESULT(0);
-                    }
                     0x52 => {
                         // 'R' — rotate 90° CW
                         let bounds = if let Ok(mut state) = cell.try_borrow_mut() {

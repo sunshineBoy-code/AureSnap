@@ -61,6 +61,7 @@ pub const IDM_AUTOSTART: u32 = 1007;
 pub const IDM_RELOAD_CONFIG: u32 = 1008;
 pub const IDM_SCROLL_CAPTURE: u32 = 1009;
 pub const IDM_CHECK_UPDATE: u32 = 1010;
+pub const IDM_HOTKEY_SETTINGS: u32 = 1011;
 
 const TRAY_ICON_UID: u32 = 1;
 const EMBEDDED_APP_ICON_ID: usize = 1;
@@ -182,25 +183,39 @@ fn load_embedded_tray_icon() -> Result<HICON, String> {
 }
 
 /// Displays the Chinese tray context menu at the current cursor position with an explicit
-/// autostart check state.
-pub fn show_tray_context_menu_with_state(hwnd: HWND, autostart_checked: bool) {
+/// autostart check state and dynamic hotkey labels from `config`.
+pub fn show_tray_context_menu_with_config(
+    hwnd: HWND,
+    autostart_checked: bool,
+    config: &AppConfig,
+) {
+    let capture_label = to_wide_null(&format!("截图 ({})", config.capture_hotkey));
+    let scroll_label = to_wide_null(&format!("滚动长截图 ({})", config.scroll_hotkey));
+    let pin_label = to_wide_null(&format!("剪贴板贴图 ({})", config.pin_hotkey));
+    let check_update_label = to_wide_null(&check_update_menu_label());
+
     unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
 
-        let _ = AppendMenuW(hmenu, MF_STRING, IDM_CAPTURE as usize, w!("截图 (F1)"));
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            IDM_CAPTURE as usize,
+            PCWSTR(capture_label.as_ptr()),
+        );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_SCROLL_CAPTURE as usize,
-            w!("滚动长截图 (F2)"),
+            PCWSTR(scroll_label.as_ptr()),
         );
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
             IDM_PIN_CLIPBOARD as usize,
-            w!("剪贴板贴图 (F3)"),
+            PCWSTR(pin_label.as_ptr()),
         );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
@@ -231,6 +246,12 @@ pub fn show_tray_context_menu_with_state(hwnd: HWND, autostart_checked: bool) {
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
+            IDM_HOTKEY_SETTINGS as usize,
+            w!("快捷键设置..."),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
             IDM_OPEN_CONFIG as usize,
             w!("打开配置文件"),
         );
@@ -241,10 +262,6 @@ pub fn show_tray_context_menu_with_state(hwnd: HWND, autostart_checked: bool) {
             w!("重新加载配置"),
         );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let check_update_label: Vec<u16> = check_update_menu_label()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
@@ -268,6 +285,16 @@ pub fn show_tray_context_menu_with_state(hwnd: HWND, autostart_checked: bool) {
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
     }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Displays the Chinese tray context menu at the current cursor position with an explicit
+/// autostart check state, using default hotkey labels.
+pub fn show_tray_context_menu_with_state(hwnd: HWND, autostart_checked: bool) {
+    show_tray_context_menu_with_config(hwnd, autostart_checked, &AppConfig::default());
 }
 
 /// Formats the tray menu label for checking application updates using the package version.
@@ -1015,7 +1042,7 @@ mod tests {
         let t2 = u32::from_le_bytes(rsrc[32..36].try_into().unwrap());
         assert_eq!([t0, t1, t2], [3, 14, 16]);
 
-        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.2.0 ProductName "HG Prism" in `.rsrc`.
+        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.3.0 ProductName "HG Prism" in `.rsrc`.
         let magic = 0xFEEF_04BDu32.to_le_bytes();
         assert!(
             rsrc.windows(4).any(|w| w == magic),
@@ -1029,13 +1056,13 @@ mod tests {
             rsrc.windows(product_utf16.len()).any(|w| w == product_utf16),
             "ProductName 'HG Prism' not found in .rsrc"
         );
-        let ver_utf16: Vec<u8> = "1.0.2.0"
+        let ver_utf16: Vec<u8> = "1.0.3.0"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(
             rsrc.windows(ver_utf16.len()).any(|w| w == ver_utf16),
-            "Version '1.0.2.0' not found in .rsrc"
+            "Version '1.0.3.0' not found in .rsrc"
         );
     }
 
@@ -1046,7 +1073,7 @@ mod tests {
             check_update_menu_label(),
             format!("检查更新 (v{})", env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(check_update_menu_label(), "检查更新 (v1.0.2)");
+        assert_eq!(check_update_menu_label(), "检查更新 (v1.0.3)");
     }
 
     #[test]

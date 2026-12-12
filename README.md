@@ -6,7 +6,7 @@
 
 **基于 Rust 与 Direct2D 打造的 Windows 原生极速截图、贴图、离线 OCR、滚动长截图与双语翻译工具**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.2-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
+[![Version](https://img.shields.io/badge/Version-v1.0.3-0ea5e9?style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![CI](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml/badge.svg)](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml)
@@ -39,13 +39,14 @@
 | **WinRT 离线 OCR** | 直接调用 Windows 内置 WinRT `Windows.Media.Ocr` 引擎，纯本地离线高精度识别中英文与多语言文字，零云端延迟、保护隐私。 |
 | **双语划屏翻译** | 内置 WinHTTP 免 Key 中英双语翻译通道，开箱即用；同时支持配置 **OpenAI 兼容自定义 API**（兼容 DeepSeek、硅基流动、本地 Ollama 等）获得更高质量翻译。 |
 | **抗固定顶栏滚动长截图** | 面向网页与长文档的自动滚轮捕获与图像拼接算法，智能过滤固定导航栏（Sticky Header）与重复帧，流畅输出高清长图。 |
+| **图形化快捷键设置** | 托盘右键菜单内置原生**快捷键设置**窗口，点击输入框直接按下组合键即可录制，支持全部 12 项全局与选区快捷键自定义、冲突检测、一键恢复默认与保存即热重载。 |
 | **轻量驻留与维护** | 系统托盘低内存驻留，支持**开机自启**、TOML **配置热重载**（修改即生效）以及基于 GitHub Releases 的**自动检查更新与无感自更新**。 |
 
 ---
 
 ## 快捷键一览
 
-### 全局热键（可在配置文件中自定义）
+### 全局热键（可在托盘菜单「快捷键设置」或配置文件中自定义）
 
 | 快捷键 | 功能说明 |
 | :--- | :--- |
@@ -53,7 +54,7 @@
 | `F2` | 启动滚动长截图（抗固定顶栏自动拼接） |
 | `F3` | 将剪贴板中的图片或纯文本直接贴图到桌面（便签模式） |
 
-### 截图选区与标注快捷键
+### 截图选区与标注快捷键（默认键位，均可在「快捷键设置」中自定义）
 
 | 快捷键 | 功能说明 |
 | :--- | :--- |
@@ -84,7 +85,7 @@
 
 ## 配置说明
 
-配置文件位于 `%APPDATA%\jietu\config.toml`，首次运行自动生成。支持**热重载**，在托盘菜单点击「打开配置文件」编辑保存后即可立即生效（部分字段留空或省略时自动使用默认值）：
+配置文件位于 `%APPDATA%\jietu\config.toml`，首次运行自动生成。可在托盘右键菜单直接打开原生**快捷键设置**窗口可视化修改全部 12 项快捷键（带冲突检测与即时热重载），或点击「打开配置文件」手动编辑保存（部分字段留空或省略时自动使用默认值）：
 
 ```toml
 # 全局热键（支持 Ctrl / Alt / Shift / Win 组合，如 "Ctrl+Shift+A"）

@@ -52,11 +52,12 @@ use crate::overlay::OverlayAction;
 use crate::pin::PinManager;
 use crate::platform::tray::{
     TrayIcon, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_SCROLL, IDM_AUTOSTART, IDM_CAPTURE,
-    IDM_CHECK_UPDATE, IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_OPEN_CONFIG,
-    IDM_PIN_CLIPBOARD, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE, WM_TRAY_ICON,
+    IDM_CHECK_UPDATE, IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_HOTKEY_SETTINGS,
+    IDM_OPEN_CONFIG, IDM_PIN_CLIPBOARD, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE, WM_TRAY_ICON,
 };
 use crate::platform::{clipboard, tray};
 use crate::scroll::ScrollCaptureAction;
+use crate::ui::hotkey_window::WM_HOTKEYS_UPDATED;
 use crate::ui::result_window::WM_PIN_TEXT_REQUEST;
 use crate::updater::{UpdateCheckOutcome, UpdateInfo};
 use crate::win_detect::WindowDetector;
@@ -726,11 +727,11 @@ fn trigger_pin_ocr_text(cell: &RefCell<ControllerState>) {
     }
 }
 
-fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, notify_on_success: bool) {
+fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, success_msg: Option<&str>) {
     match tray::register_app_hotkeys(hwnd, cfg) {
         Ok(()) => {
-            if notify_on_success {
-                tray::show_balloon_tip(hwnd, "HG Prism", "配置已重新加载");
+            if let Some(msg) = success_msg {
+                tray::show_balloon_tip(hwnd, "HG Prism", msg);
             }
         }
         Err(err_msg) => {
@@ -738,7 +739,7 @@ fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, notify_on_success
                 hwnd,
                 "HG Prism 热键冲突",
                 &format!(
-                    "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开配置文件修改。"
+                    "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开快捷键设置或配置文件修改。"
                 ),
             );
         }
@@ -789,13 +790,13 @@ fn toggle_autostart(hwnd: HWND) {
     }
 }
 
-fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>) {
+fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>, success_msg: &str) {
     tray::unregister_app_hotkeys(hwnd);
     let new_cfg = AppConfig::load_or_default();
     if let Ok(mut state) = cell.try_borrow_mut() {
         state.config = new_cfg.clone();
     }
-    register_hotkeys_with_feedback(hwnd, &new_cfg, true);
+    register_hotkeys_with_feedback(hwnd, &new_cfg, Some(success_msg));
 }
 
 fn open_config_file(hwnd: HWND, cell: &RefCell<ControllerState>) {
@@ -891,12 +892,17 @@ unsafe extern "system" fn controller_wnd_proc(
             match event {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => trigger_capture(hwnd, cell),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
-                    let has_tray = cell
+                    let cfg_opt = cell
                         .try_borrow()
-                        .map(|s| s.tray.is_some())
-                        .unwrap_or(false);
-                    if has_tray {
-                        tray::show_tray_context_menu(hwnd);
+                        .ok()
+                        .filter(|s| s.tray.is_some())
+                        .map(|s| s.config.clone());
+                    if let Some(cfg) = cfg_opt {
+                        tray::show_tray_context_menu_with_config(
+                            hwnd,
+                            tray::is_autostart_enabled(),
+                            &cfg,
+                        );
                     }
                 }
                 _ => {}
@@ -920,8 +926,14 @@ unsafe extern "system" fn controller_wnd_proc(
                     }
                 }
                 IDM_AUTOSTART => toggle_autostart(hwnd),
+                IDM_HOTKEY_SETTINGS => {
+                    let cfg_opt = cell.try_borrow().ok().map(|s| s.config.clone());
+                    if let Some(cfg) = cfg_opt {
+                        ui::hotkey_window::show_hotkey_settings_window(hwnd, cfg);
+                    }
+                }
                 IDM_OPEN_CONFIG => open_config_file(hwnd, cell),
-                IDM_RELOAD_CONFIG => reload_config_and_hotkeys(hwnd, cell),
+                IDM_RELOAD_CONFIG => reload_config_and_hotkeys(hwnd, cell, "配置已重新加载"),
                 IDM_CHECK_UPDATE => trigger_check_for_updates(hwnd, cell),
                 IDM_EXIT => {
                     let _ = DestroyWindow(hwnd);
@@ -932,6 +944,10 @@ unsafe extern "system" fn controller_wnd_proc(
         }
         WM_PIN_TEXT_REQUEST => {
             trigger_pin_ocr_text(cell);
+            LRESULT(0)
+        }
+        WM_HOTKEYS_UPDATED => {
+            reload_config_and_hotkeys(hwnd, cell, "快捷键已保存并生效");
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1031,7 +1047,7 @@ fn main() {
             }
         }
     }
-    register_hotkeys_with_feedback(hwnd, &cfg, false);
+    register_hotkeys_with_feedback(hwnd, &cfg, None);
 
     if cfg.auto_check_updates && has_update_source(&cfg) {
         spawn_silent_startup_update_check(hwnd, cfg.clone(), shutting_down);

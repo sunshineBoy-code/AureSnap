@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTS
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_IBEAM,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WM_CHAR,
     WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
@@ -78,7 +78,7 @@ fn imm32_api() -> Option<&'static Imm32Api> {
 use crate::annotation::{
     composite_annotations, AnnotationDoc, AnnotationItem, AnnotationKind, AnnotationTool,
 };
-use crate::config::AppConfig;
+use crate::config::{self, AppConfig};
 use crate::render::d2d::D2DRenderer;
 use crate::render::overlay_draw::{
     hit_test_handle, render_overlay, OverlayRenderState, ResizeHandle, ToolbarAction,
@@ -799,24 +799,27 @@ impl<'a> OverlayController<'a> {
         }
     }
 
-    fn on_key_down(&mut self, vk: VIRTUAL_KEY, lparam: LPARAM) {
+    fn on_key_down(&mut self, vk: VIRTUAL_KEY, lparam: LPARAM) -> bool {
         let is_repeat = (lparam.0 & (1 << 30)) != 0;
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+        let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
+        let vk_u32 = vk.0 as u32;
 
         if self.editing_text {
             match vk {
                 VK_ESCAPE => {
                     self.cancel_text_if_editing();
                     self.invalidate();
+                    return true;
                 }
                 VK_RETURN => {
                     self.commit_text_if_editing();
                     self.invalidate();
+                    return true;
                 }
-                _ => {}
+                _ => return false,
             }
-            return;
         }
 
         if vk == VK_ESCAPE {
@@ -826,7 +829,7 @@ impl<'a> OverlayController<'a> {
             } else {
                 self.finish(OverlayAction::Cancelled);
             }
-            return;
+            return true;
         }
 
         if vk == VK_SHIFT {
@@ -838,7 +841,7 @@ impl<'a> OverlayController<'a> {
                 self.show_hex = !self.show_hex;
                 self.invalidate();
             }
-            return;
+            return true;
         }
 
         if self.scroll_select_mode {
@@ -854,46 +857,44 @@ impl<'a> OverlayController<'a> {
                 if let Some(region_screen) = chosen {
                     self.finish(OverlayAction::StartScrollCapture { region_screen });
                 }
+                return true;
             }
-            return;
+            return false;
         }
 
-        if ctrl {
-            match vk.0 as u8 {
-                b'Z' => {
-                    self.doc.undo();
-                    self.invalidate();
-                }
-                b'Y' => {
-                    self.doc.redo();
-                    self.invalidate();
-                }
-                b'C' => {
-                    if let Some((img, _, _)) = self.finalize_image() {
-                        self.finish(OverlayAction::CopyToClipboard(img));
-                    }
-                }
-                b'S' => {
-                    if let Some((img, _, _)) = self.finalize_image() {
-                        self.finish(OverlayAction::SaveToFile(img));
-                    }
-                }
-                b'T' => {
-                    if let Some((img, screen_x, screen_y)) = self.finalize_image() {
-                        self.finish(OverlayAction::PinToScreen {
-                            image: img,
-                            screen_x,
-                            screen_y,
-                        });
-                    }
-                }
-                _ => {}
-            }
-            return;
+        if config::matches_hotkey(&self.config.undo_hotkey, vk_u32, ctrl, shift, alt) {
+            self.doc.undo();
+            self.invalidate();
+            return true;
         }
-
-        // Non-Ctrl keys:
-        if vk.0 as u8 == b'C' {
+        if config::matches_hotkey(&self.config.redo_hotkey, vk_u32, ctrl, shift, alt) {
+            self.doc.redo();
+            self.invalidate();
+            return true;
+        }
+        if config::matches_hotkey(&self.config.overlay_copy_hotkey, vk_u32, ctrl, shift, alt) {
+            if let Some((img, _, _)) = self.finalize_image() {
+                self.finish(OverlayAction::CopyToClipboard(img));
+            }
+            return true;
+        }
+        if config::matches_hotkey(&self.config.overlay_save_hotkey, vk_u32, ctrl, shift, alt) {
+            if let Some((img, _, _)) = self.finalize_image() {
+                self.finish(OverlayAction::SaveToFile(img));
+            }
+            return true;
+        }
+        if config::matches_hotkey(&self.config.overlay_pin_hotkey, vk_u32, ctrl, shift, alt) {
+            if let Some((img, screen_x, screen_y)) = self.finalize_image() {
+                self.finish(OverlayAction::PinToScreen {
+                    image: img,
+                    screen_x,
+                    screen_y,
+                });
+            }
+            return true;
+        }
+        if config::matches_hotkey(&self.config.copy_color_hotkey, vk_u32, ctrl, shift, alt) {
             let c = self
                 .screen
                 .sample_pixel(self.cursor.x, self.cursor.y)
@@ -904,60 +905,63 @@ impl<'a> OverlayController<'a> {
                 c.to_rgb_string()
             };
             self.finish(OverlayAction::CopyColor(text));
-            return;
+            return true;
         }
 
         if self.selection.is_some() {
-            match vk.0 as u8 {
-                b'O' => {
-                    if let Some((img, _, _)) = self.finalize_image() {
-                        self.finish(OverlayAction::Ocr {
-                            image: img,
-                            auto_translate: false,
-                        });
-                    }
-                    return;
+            if config::matches_hotkey(&self.config.ocr_hotkey, vk_u32, ctrl, shift, alt) {
+                if let Some((img, _, _)) = self.finalize_image() {
+                    self.finish(OverlayAction::Ocr {
+                        image: img,
+                        auto_translate: false,
+                    });
                 }
-                b'T' => {
-                    if let Some((img, _, _)) = self.finalize_image() {
-                        self.finish(OverlayAction::Ocr {
-                            image: img,
-                            auto_translate: true,
-                        });
-                    }
-                    return;
+                return true;
+            }
+            if config::matches_hotkey(&self.config.translate_hotkey, vk_u32, ctrl, shift, alt) {
+                if let Some((img, _, _)) = self.finalize_image() {
+                    self.finish(OverlayAction::Ocr {
+                        image: img,
+                        auto_translate: true,
+                    });
                 }
-                b'L' => {
-                    if let Some(region_screen) = self.selection_screen_rect() {
-                        self.finish(OverlayAction::StartScrollCapture { region_screen });
-                    }
-                    return;
+                return true;
+            }
+            if config::matches_hotkey(&self.config.overlay_scroll_hotkey, vk_u32, ctrl, shift, alt)
+            {
+                if let Some(region_screen) = self.selection_screen_rect() {
+                    self.finish(OverlayAction::StartScrollCapture { region_screen });
                 }
-                _ => {}
+                return true;
             }
         }
 
-        if vk == VK_RETURN {
+        if vk == VK_RETURN && !ctrl && !alt {
             if let Some((img, _, _)) = self.finalize_image() {
                 self.finish(OverlayAction::CopyToClipboard(img));
             }
-            return;
+            return true;
         }
 
         // Arrow-key 1px (or Shift+Arrow 10px) selection nudge.
-        let step = if shift { 10 } else { 1 };
-        let delta = match vk {
-            VK_LEFT => Some((-step, 0)),
-            VK_RIGHT => Some((step, 0)),
-            VK_UP => Some((0, -step)),
-            VK_DOWN => Some((0, step)),
-            _ => None,
-        };
-        if let (Some((dx, dy)), Some(sel)) = (delta, self.selection) {
-            self.selection = Some(move_rect_clamped(sel, dx, dy, self.screen_bounds));
-            self.sync_toolbar();
-            self.invalidate();
+        if !ctrl && !alt {
+            let step = if shift { 10 } else { 1 };
+            let delta = match vk {
+                VK_LEFT => Some((-step, 0)),
+                VK_RIGHT => Some((step, 0)),
+                VK_UP => Some((0, -step)),
+                VK_DOWN => Some((0, step)),
+                _ => None,
+            };
+            if let (Some((dx, dy)), Some(sel)) = (delta, self.selection) {
+                self.selection = Some(move_rect_clamped(sel, dx, dy, self.screen_bounds));
+                self.sync_toolbar();
+                self.invalidate();
+                return true;
+            }
         }
+
+        false
     }
 
     fn on_key_up(&mut self, vk: VIRTUAL_KEY) {
@@ -1034,6 +1038,7 @@ impl<'a> OverlayController<'a> {
             let state = OverlayRenderState {
                 screen: &self.screen,
                 bg_bitmap,
+                config: self.config,
                 hover_rect: self.hover_rect,
                 selection: self.selection,
                 cursor: self.cursor,
@@ -1317,11 +1322,17 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            if let Ok(mut ctrl) = cell.try_borrow_mut() {
-                ctrl.on_key_down(VIRTUAL_KEY(wparam.0 as u16), lparam);
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let handled = if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                ctrl.on_key_down(VIRTUAL_KEY(wparam.0 as u16), lparam)
+            } else {
+                false
+            };
+            if handled || msg == WM_KEYDOWN {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            LRESULT(0)
         }
         WM_KEYUP => {
             if let Ok(mut ctrl) = cell.try_borrow_mut() {
