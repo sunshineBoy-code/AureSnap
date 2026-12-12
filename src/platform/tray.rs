@@ -62,6 +62,7 @@ pub const IDM_AUTOSTART: u32 = 1007;
 pub const IDM_RELOAD_CONFIG: u32 = 1008;
 pub const IDM_SCROLL_CAPTURE: u32 = 1009;
 pub const IDM_CHECK_UPDATE: u32 = 1010;
+pub const IDM_SETTINGS: u32 = 1012;
 pub const IDM_HOTKEY_SETTINGS: u32 = 1011;
 
 const TRAY_ICON_UID: u32 = 1;
@@ -190,7 +191,13 @@ pub fn show_tray_context_menu_with_config(
     autostart_checked: bool,
     config: &AppConfig,
 ) {
-    let capture_label = to_wide_null(&format!("截图 ({})", config.capture_hotkey));
+    let capture_label = if matches!(config.capture_delay_secs, 3 | 5 | 10) {
+        to_wide_null(&format!(
+            "延迟 {} 秒截图（{}，再按取消）", config.capture_delay_secs, config.capture_hotkey
+        ))
+    } else {
+        to_wide_null(&format!("截图 ({})", config.capture_hotkey))
+    };
     let scroll_label = to_wide_null(&format!("滚动长截图 ({})", config.scroll_hotkey));
     let pin_label = to_wide_null(&format!("剪贴板贴图 ({})", config.pin_hotkey));
     let check_update_label = to_wide_null(&check_update_menu_label());
@@ -243,6 +250,12 @@ pub fn show_tray_context_menu_with_config(
             autostart_flags,
             IDM_AUTOSTART as usize,
             w!("开机自动启动"),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            IDM_SETTINGS as usize,
+            w!("设置中心..."),
         );
         let _ = AppendMenuW(
             hmenu,
@@ -796,6 +809,31 @@ fn is_jpeg_ext(ext: &str) -> bool {
     ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
 }
 
+pub fn auto_save(hwnd: HWND, img: &CapturedImage, cfg: &AppConfig) {
+    if cfg.auto_save {
+        if let Err(err) = save_copy(img, cfg) {
+            show_balloon_tip(hwnd, "自动保存失败", &err);
+        }
+    }
+}
+
+fn save_copy(img: &CapturedImage, cfg: &AppConfig) -> Result<PathBuf, String> {
+    let dir = Path::new(&cfg.save_directory);
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err("请在设置中心选择可用的保存文件夹".into());
+    }
+    let ext = if is_jpeg_ext(&cfg.default_save_format) { "jpg" } else { "png" };
+    let stem = default_save_stem();
+    for index in 0u32.. {
+        let path = dir.join(format!("{stem}_{index:03}.{ext}"));
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            save_image_to_file(img, &path, cfg.jpeg_quality)?;
+            return Ok(path);
+        }
+    }
+    unreachable!()
+}
+
 /// Opens a native Windows Save File dialog configured for PNG and JPEG images.
 /// Returns the selected `PathBuf`, or `None` if the user cancelled.
 fn show_save_image_dialog(owner: HWND, default_format: &str) -> Result<Option<PathBuf>, String> {
@@ -1126,6 +1164,14 @@ mod tests {
         assert_eq!(fs::read(unsupported).unwrap(), b"original");
         assert!(save_image_to_file(&img, &dir.join("out"), 90).is_err());
         assert!(save_image_to_file(&img, &dir.join("missing/out.png"), 90).is_err());
+
+        let mut cfg = AppConfig::default();
+        assert!(save_copy(&img, &cfg).is_err());
+        cfg.save_directory = dir.to_string_lossy().into_owned();
+        let first = save_copy(&img, &cfg).unwrap();
+        let second = save_copy(&img, &cfg).unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_file() && second.is_file());
 
         let png_path = dir.join("out.png");
         save_image_to_file(&img, &png_path, 90).expect("save png");
