@@ -1,8 +1,12 @@
 [package]
-name = "jietu"
+name = "hg-prism"
 version = "1.0.0"
 edition = "2021"
-description = "Lightweight Windows screenshot, annotation, OCR, scrolling capture, translation, and screen-pinning tool"
+description = "HG Prism — Lightweight native Windows screenshot, annotation, OCR, scrolling capture, translation, and screen-pinning tool"
+
+[[bin]]
+name = "HGPrism"
+path = "src/main.rs"
 
 [dependencies]
 windows = { version = "0.58", features = [

@@ -65,7 +65,7 @@ pub const IDM_CHECK_UPDATE: u32 = 1010;
 const TRAY_ICON_UID: u32 = 1;
 const EMBEDDED_APP_ICON_ID: usize = 1;
 const RUN_REG_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_REG_VALUE_NAME: PCWSTR = w!("Jietu");
+const RUN_REG_VALUE_NAME: PCWSTR = w!("HGPrism");
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -102,7 +102,7 @@ impl TrayIcon {
         nid.uCallbackMessage = WM_TRAY_ICON;
         nid.hIcon = icon;
 
-        copy_str_to_utf16_buf("HG Jietu - 极速截图·OCR·长截图·翻译", &mut nid.szTip);
+        copy_str_to_utf16_buf("HG Prism - 极速截图·贴图·OCR·翻译", &mut nid.szTip);
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if !ok.as_bool() {
@@ -281,7 +281,7 @@ pub fn show_tray_context_menu(hwnd: HWND) {
     show_tray_context_menu_with_state(hwnd, is_autostart_enabled());
 }
 
-/// Returns `true` if `Jietu` is registered under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+/// Returns `true` if `HGPrism` is registered under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 pub fn is_autostart_enabled() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
@@ -764,7 +764,7 @@ fn default_save_filename(default_format: &str) -> String {
         "png"
     };
     format!(
-        "Jietu_{:04}{:02}{:02}_{:02}{:02}{:02}.{ext}",
+        "HGPrism_{:04}{:02}{:02}_{:02}{:02}{:02}.{ext}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
 }
@@ -906,8 +906,8 @@ mod tests {
     fn generated_ico_asset_contains_valid_multiresolution_frames() {
         let ico_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets")
-            .join("jietu.ico");
-        let bytes = fs::read(&ico_path).expect("read assets/jietu.ico");
+            .join("hg_prism.ico");
+        let bytes = fs::read(&ico_path).expect("read assets/hg_prism.ico");
         assert!(bytes.len() > 6 + 5 * 16);
 
         let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
@@ -933,28 +933,34 @@ mod tests {
                 let decoded = CapturedImage::decode_png(frame).expect("decode 256x256 ICO PNG");
                 assert_eq!(decoded.width, 256);
                 assert_eq!(decoded.height, 256);
-                // Corner transparent, center opaque.
-                assert_eq!(decoded.bgra[3], 0);
+                // All 4 corners outside the squircle must be 100% transparent, center opaque.
+                let corners = [
+                    0,
+                    255 * 4,
+                    (255 * 256) * 4,
+                    (255 * 256 + 255) * 4,
+                ];
+                for c in corners {
+                    assert_eq!(decoded.bgra[c + 3], 0, "corner at byte offset {c} must be transparent");
+                }
                 let c_idx = (128 * 256 + 128) * 4;
                 assert_eq!(decoded.bgra[c_idx + 3], 255);
-                // Verify luminous white "H" stem and electric cyan "G" stroke in 256x256 icon.
-                let h_idx = (128 * 256 + 48) * 4;
-                assert_eq!(decoded.bgra[h_idx + 3], 255);
+                // Verify bright brushed-titanium HG monogram pixels in the central region.
+                let mut bright_hg_pixels = 0usize;
+                for y in 64..192 {
+                    for x in 40..216 {
+                        let idx = (y * 256 + x) * 4;
+                        let lum = decoded.bgra[idx] as u32
+                            + decoded.bgra[idx + 1] as u32
+                            + decoded.bgra[idx + 2] as u32;
+                        if decoded.bgra[idx + 3] == 255 && lum > 540 {
+                            bright_hg_pixels += 1;
+                        }
+                    }
+                }
                 assert!(
-                    decoded.bgra[h_idx] > 220
-                        && decoded.bgra[h_idx + 1] > 220
-                        && decoded.bgra[h_idx + 2] > 220,
-                    "expected white H stem in 256x256 icon, got {:?}",
-                    &decoded.bgra[h_idx..h_idx + 4]
-                );
-                let g_idx = (128 * 256 + 148) * 4;
-                assert_eq!(decoded.bgra[g_idx + 3], 255);
-                assert!(
-                    decoded.bgra[g_idx] > 210
-                        && decoded.bgra[g_idx + 1] > 180
-                        && decoded.bgra[g_idx + 2] < 100,
-                    "expected cyan G arc in 256x256 icon, got {:?}",
-                    &decoded.bgra[g_idx..g_idx + 4]
+                    bright_hg_pixels > 1000,
+                    "expected >1000 bright titanium HG pixels in 256x256 icon, got {bright_hg_pixels}"
                 );
             } else {
                 // Smaller frames are 32bpp BITMAPINFOHEADER DIBs.
@@ -1009,19 +1015,19 @@ mod tests {
         let t2 = u32::from_le_bytes(rsrc[32..36].try_into().unwrap());
         assert_eq!([t0, t1, t2], [3, 14, 16]);
 
-        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.0.0 ProductName "HG Jietu" in `.rsrc`.
+        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.0.0 ProductName "HG Prism" in `.rsrc`.
         let magic = 0xFEEF_04BDu32.to_le_bytes();
         assert!(
             rsrc.windows(4).any(|w| w == magic),
             "VS_FIXEDFILEINFO signature not found in .rsrc"
         );
-        let product_utf16: Vec<u8> = "HG Jietu"
+        let product_utf16: Vec<u8> = "HG Prism"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(
             rsrc.windows(product_utf16.len()).any(|w| w == product_utf16),
-            "ProductName 'HG Jietu' not found in .rsrc"
+            "ProductName 'HG Prism' not found in .rsrc"
         );
         let ver_utf16: Vec<u8> = "1.0.0.0"
             .encode_utf16()
@@ -1046,11 +1052,11 @@ mod tests {
     #[test]
     fn default_filename_format_matches_pattern() {
         let png_name = default_save_filename("png");
-        assert!(png_name.starts_with("Jietu_"));
+        assert!(png_name.starts_with("HGPrism_"));
         assert!(png_name.ends_with(".png"));
 
         let jpg_name = default_save_filename("JPEG");
-        assert!(jpg_name.starts_with("Jietu_"));
+        assert!(jpg_name.starts_with("HGPrism_"));
         assert!(jpg_name.ends_with(".jpg"));
     }
 

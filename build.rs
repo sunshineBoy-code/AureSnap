@@ -1,6 +1,6 @@
-//! Build script that embeds `assets/jietu.ico` (RT_GROUP_ICON ID=1 + RT_ICON IDs 1..=N)
+//! Build script that embeds `assets/hg_prism.ico` (RT_GROUP_ICON ID=1 + RT_ICON IDs 1..=N)
 //! and Windows `VS_VERSION_INFO` (RT_VERSION ID=1) into a native x86_64 COFF `.rsrc` object
-//! file linked into `jietu.exe`, with zero external resource-compiler dependencies.
+//! file linked into `HGPrism.exe`, with zero external resource-compiler dependencies.
 
 use std::env;
 use std::fs;
@@ -148,12 +148,15 @@ fn build_version_info() -> Vec<u8> {
     pad4(&mut string_table);
 
     let entries = [
-        ("ProductName", "HG Jietu"),
-        ("FileDescription", "HG Jietu 极速截图·OCR·长截图·翻译工具"),
+        ("ProductName", "HG Prism"),
+        (
+            "FileDescription",
+            "HG Prism — 极速原生截图·贴图·OCR·长截图·翻译工具",
+        ),
         ("FileVersion", "1.0.0.0"),
         ("ProductVersion", "1.0.0.0"),
-        ("OriginalFilename", "jietu.exe"),
-        ("InternalName", "jietu"),
+        ("OriginalFilename", "HGPrism.exe"),
+        ("InternalName", "HGPrism"),
     ];
     for (i, (k, v)) in entries.iter().enumerate() {
         let child = build_version_string_node(k, v);
@@ -412,7 +415,7 @@ fn build_coff_rsrc_object(mut groups: Vec<ResourceTypeGroup>) -> Vec<u8> {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/jietu.ico");
+    println!("cargo:rerun-if-changed=assets/hg_prism.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -422,7 +425,7 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let ico_path = manifest_dir.join("assets").join("jietu.ico");
+    let ico_path = manifest_dir.join("assets").join("hg_prism.ico");
     let ico_bytes = fs::read(&ico_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", ico_path.display()));
     let frames = parse_ico(&ico_bytes)

@@ -585,7 +585,7 @@ pub fn show_ocr_result_window(
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             RESULT_WINDOW_CLASS,
-            w!("HG Jietu — OCR 与翻译"),
+            w!("HG Prism — OCR 与翻译"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             init_x,
             init_y,

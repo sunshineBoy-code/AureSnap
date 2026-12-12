@@ -28,10 +28,10 @@ jobs:
       - name: Generate SHA-256 checksum
         shell: pwsh
         run: |
-          $exePath = "target/release/jietu.exe"
-          $shaPath = "target/release/jietu.exe.sha256"
+          $exePath = "target/release/HGPrism.exe"
+          $shaPath = "target/release/HGPrism.exe.sha256"
           $hash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $content = "$hash  jietu.exe`n"
+          $content = "$hash  HGPrism.exe`n"
           [System.IO.File]::WriteAllText((Join-Path $PWD $shaPath), $content, (New-Object System.Text.UTF8Encoding $false))
           Get-Content $shaPath
 
@@ -40,5 +40,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            target/release/jietu.exe
-            target/release/jietu.exe.sha256
+            target/release/HGPrism.exe
+            target/release/HGPrism.exe.sha256

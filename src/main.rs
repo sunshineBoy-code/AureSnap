@@ -1,4 +1,4 @@
-//! Entry point for `jietu` — lightweight Windows screenshot, annotation, and pin tool.
+//! Entry point for `HG Prism` — lightweight native Windows screenshot, annotation, OCR, and pin tool.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -253,7 +253,7 @@ fn trigger_check_for_updates(hwnd: HWND, cell: &RefCell<ControllerState>) {
         };
         if state.update_in_progress {
             drop(state);
-            tray::show_balloon_tip(hwnd, "HG Jietu", "正在检查或下载更新，请稍候...");
+            tray::show_balloon_tip(hwnd, "HG Prism", "正在检查或下载更新，请稍候...");
             return;
         }
         state.update_in_progress = true;
@@ -304,7 +304,7 @@ fn start_update_download_and_apply(hwnd: HWND, info: UpdateInfo) {
 
     tray::show_balloon_tip(
         hwnd,
-        "HG Jietu",
+        "HG Prism",
         &format!("正在下载更新 v{}...", info.version),
     );
 
@@ -357,7 +357,7 @@ fn handle_update_check_done(hwnd: HWND) {
                 if !busy {
                     tray::show_balloon_tip(
                         hwnd,
-                        "HG Jietu 发现新版本",
+                        "HG Prism 发现新版本",
                         &format!(
                             "检测到新版本 v{}（当前 v{}），右键托盘点击「检查更新」即可一键升级。",
                             info.version,
@@ -374,7 +374,7 @@ fn handle_update_check_done(hwnd: HWND) {
             Ok(UpdateCheckOutcome::NotConfigured) => {
                 let resp = show_message_box(
                     hwnd,
-                    "HG Jietu — 检查更新",
+                    "HG Prism — 检查更新",
                     "尚未配置自动更新源。\n\n请在配置文件中设置 update_repo（例如 \"owner/jietu\"）或 update_manifest_url。\n\n是否立即打开配置文件？",
                     MB_YESNO | MB_ICONINFORMATION,
                 );
@@ -388,8 +388,8 @@ fn handle_update_check_done(hwnd: HWND) {
             Ok(UpdateCheckOutcome::UpToDate { current }) => {
                 let _ = show_message_box(
                     hwnd,
-                    "HG Jietu — 检查更新",
-                    &format!("HG Jietu 当前已是最新版本 (v{current})。"),
+                    "HG Prism — 检查更新",
+                    &format!("HG Prism 当前已是最新版本 (v{current})。"),
                     MB_OK | MB_ICONINFORMATION,
                 );
                 set_update_in_progress(hwnd, false);
@@ -398,7 +398,7 @@ fn handle_update_check_done(hwnd: HWND) {
                 let prompt = format_update_available_prompt(&info, updater::CURRENT_VERSION);
                 let resp = show_message_box(
                     hwnd,
-                    "HG Jietu — 发现新版本",
+                    "HG Prism — 发现新版本",
                     &prompt,
                     MB_YESNO | MB_ICONINFORMATION,
                 );
@@ -412,7 +412,7 @@ fn handle_update_check_done(hwnd: HWND) {
             Err(err) => {
                 let _ = show_message_box(
                     hwnd,
-                    "HG Jietu — 检查更新",
+                    "HG Prism — 检查更新",
                     &format!("检查更新失败：{err}"),
                     MB_OK | MB_ICONWARNING,
                 );
@@ -439,7 +439,7 @@ fn handle_update_apply_done(hwnd: HWND) {
             set_update_in_progress(hwnd, false);
             let _ = show_message_box(
                 hwnd,
-                "HG Jietu — 自动更新",
+                "HG Prism — 自动更新",
                 &format!("自动更新失败：{err}"),
                 MB_OK | MB_ICONERROR,
             );
@@ -477,7 +477,7 @@ fn dispatch_scroll_action(
             }
         }
         Err(err) => {
-            tray::show_balloon_tip(hwnd, "Jietu 滚动截图", &format!("滚动截图失败：{err}"));
+            tray::show_balloon_tip(hwnd, "HG Prism 滚动截图", &format!("滚动截图失败：{err}"));
         }
     }
 }
@@ -615,13 +615,13 @@ fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, notify_on_success
     match tray::register_app_hotkeys(hwnd, cfg) {
         Ok(()) => {
             if notify_on_success {
-                tray::show_balloon_tip(hwnd, "Jietu", "配置已重新加载");
+                tray::show_balloon_tip(hwnd, "HG Prism", "配置已重新加载");
             }
         }
         Err(err_msg) => {
             tray::show_balloon_tip(
                 hwnd,
-                "Jietu 热键冲突",
+                "HG Prism 热键冲突",
                 &format!(
                     "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开配置文件修改。"
                 ),
@@ -666,10 +666,10 @@ fn toggle_autostart(hwnd: HWND) {
             } else {
                 "已关闭开机自动启动"
             };
-            tray::show_balloon_tip(hwnd, "Jietu", msg);
+            tray::show_balloon_tip(hwnd, "HG Prism", msg);
         }
         Err(err) => {
-            tray::show_balloon_tip(hwnd, "Jietu", &format!("设置开机自动启动失败：{err}"));
+            tray::show_balloon_tip(hwnd, "HG Prism", &format!("设置开机自动启动失败：{err}"));
         }
     }
 }
@@ -885,7 +885,7 @@ fn main() {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CONTROLLER_WINDOW_CLASS,
-            w!("Jietu"),
+            w!("HG Prism"),
             WS_POPUP,
             0,
             0,

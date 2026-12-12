@@ -559,7 +559,7 @@ fn http_get_https_bytes(
     let initial = parse_https_url(url)?;
     let initial_host = initial.host.clone();
 
-    let ua_wide = to_wide_null(&format!("HG-Jietu/{CURRENT_VERSION}"));
+    let ua_wide = to_wide_null(&format!("HG-Prism/{CURRENT_VERSION}"));
     let session_raw = unsafe {
         let h = WinHttpOpen(
             PCWSTR(ua_wide.as_ptr()),
@@ -732,8 +732,9 @@ fn normalize_version_string(raw: &str) -> Result<String, String> {
 
 /// Parses a GitHub Releases `/releases/latest` JSON payload into [`UpdateInfo`].
 ///
-/// Prefers `jietu.exe` (case-insensitive), falling back to the first `.exe` asset,
-/// and pairs it with a matching `.sha256` asset if present.
+/// Prefers `HGPrism.exe` (case-insensitive), falling back to `jietu.exe` and then
+/// the first `.exe` asset for backwards compatibility, and pairs it with a matching
+/// `.sha256` asset if present.
 pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
     let root: Value =
         serde_json::from_str(body).map_err(|e| format!("解析 GitHub Release JSON 失败: {e}"))?;
@@ -766,6 +767,7 @@ pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
         .ok_or_else(|| "GitHub Release 缺少 assets 列表".to_string())?;
 
     let mut preferred_exe: Option<(String, String, Option<String>)> = None;
+    let mut legacy_exe: Option<(String, String, Option<String>)> = None;
     let mut fallback_exe: Option<(String, String, Option<String>)> = None;
     let mut sha_assets: Vec<(String, String)> = Vec::new();
 
@@ -795,8 +797,10 @@ pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
             .map(str::to_string);
 
         let lower = name.to_ascii_lowercase();
-        if lower == "jietu.exe" {
+        if lower == "hgprism.exe" {
             preferred_exe = Some((name.to_string(), url.to_string(), digest_hex));
+        } else if lower == "jietu.exe" {
+            legacy_exe = Some((name.to_string(), url.to_string(), digest_hex));
         } else if lower.ends_with(".exe") && fallback_exe.is_none() {
             fallback_exe = Some((name.to_string(), url.to_string(), digest_hex));
         } else if lower.ends_with(".sha256") {
@@ -805,6 +809,7 @@ pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
     }
 
     let (exe_name, download_url, sha256_hex) = preferred_exe
+        .or(legacy_exe)
         .or(fallback_exe)
         .ok_or_else(|| "GitHub Release 中未找到 Windows .exe 安装文件".to_string())?;
 
@@ -1186,9 +1191,45 @@ mod tests {
                     "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/jietu-linux-x86_64.tar.gz"
                 },
                 {
-                    "name": "jietu-macos-arm64.dmg",
-                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/jietu-macos-arm64.dmg"
+                    "name": "other-helper.exe",
+                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/other-helper.exe"
                 },
+                {
+                    "name": "jietu.exe",
+                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe"
+                },
+                {
+                    "name": "HGPrism.exe",
+                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/HGPrism.exe"
+                },
+                {
+                    "name": "HGPrism.exe.sha256",
+                    "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/HGPrism.exe.sha256"
+                }
+            ]
+        }"#;
+
+        let info = parse_github_release_json(sample).expect("parse github release");
+        assert_eq!(info.version, "1.0.1");
+        assert_eq!(info.notes, "Bug fixes and improvements");
+        assert_eq!(
+            info.download_url,
+            "https://github.com/owner/jietu/releases/download/v1.0.1/HGPrism.exe"
+        );
+        assert_eq!(
+            info.sha256_url.as_deref(),
+            Some("https://github.com/owner/jietu/releases/download/v1.0.1/HGPrism.exe.sha256")
+        );
+        assert_eq!(info.sha256_hex, None);
+        assert_eq!(
+            info.html_url,
+            "https://github.com/owner/jietu/releases/tag/v1.0.1"
+        );
+
+        // Backwards compatibility: falls back to legacy jietu.exe if HGPrism.exe is absent.
+        let legacy_sample = r#"{
+            "tag_name": "v1.0.1",
+            "assets": [
                 {
                     "name": "other-helper.exe",
                     "browser_download_url": "https://github.com/owner/jietu/releases/download/v1.0.1/other-helper.exe"
@@ -1203,22 +1244,14 @@ mod tests {
                 }
             ]
         }"#;
-
-        let info = parse_github_release_json(sample).expect("parse github release");
-        assert_eq!(info.version, "1.0.1");
-        assert_eq!(info.notes, "Bug fixes and improvements");
+        let legacy_info = parse_github_release_json(legacy_sample).expect("parse legacy release");
         assert_eq!(
-            info.download_url,
+            legacy_info.download_url,
             "https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe"
         );
         assert_eq!(
-            info.sha256_url.as_deref(),
+            legacy_info.sha256_url.as_deref(),
             Some("https://github.com/owner/jietu/releases/download/v1.0.1/jietu.exe.sha256")
-        );
-        assert_eq!(info.sha256_hex, None);
-        assert_eq!(
-            info.html_url,
-            "https://github.com/owner/jietu/releases/tag/v1.0.1"
         );
 
         let no_exe = r#"{
@@ -1236,8 +1269,8 @@ mod tests {
             "tag_name": "v1.0.3",
             "assets": [
                 {
-                    "name": "jietu.exe",
-                    "browser_download_url": "http://insecure.example.com/jietu.exe"
+                    "name": "HGPrism.exe",
+                    "browser_download_url": "http://insecure.example.com/HGPrism.exe"
                 }
             ]
         }"#;
