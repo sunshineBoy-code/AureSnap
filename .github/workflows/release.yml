@@ -25,20 +25,47 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Generate SHA-256 checksum
+      - name: Generate SHA-256 checksum & Chinese release notes
         shell: pwsh
         run: |
           $exePath = "target/release/HGPrism.exe"
           $shaPath = "target/release/HGPrism.exe.sha256"
           $hash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeMb = [math]::Round((Get-Item $exePath).Length / 1MB, 2)
           $content = "$hash  HGPrism.exe`n"
           [System.IO.File]::WriteAllText((Join-Path $PWD $shaPath), $content, (New-Object System.Text.UTF8Encoding $false))
           Get-Content $shaPath
 
+          $tag = $env:GITHUB_REF_NAME
+          $tagNotes = (git tag -l --format="%(contents)" $tag | Out-String).Trim()
+          if ([string]::IsNullOrWhiteSpace($tagNotes)) {
+            $tagNotes = "## 更新内容`n`n- 稳定性优化与体验改进"
+          }
+
+          $lines = @(
+            $tagNotes,
+            "",
+            "---",
+            "",
+            "## 下载与完整性校验",
+            "",
+            "- **Windows 64 位单文件免安装版**：``HGPrism.exe``（约 $sizeMb MB，双击即用，零外部运行库依赖）",
+            "- **SHA-256 校验值**：``$hash``",
+            "",
+            "可在 PowerShell 中运行以下命令校验文件完整性：",
+            '```powershell',
+            "(Get-FileHash .\HGPrism.exe -Algorithm SHA256).Hash.ToLower() -eq `"$hash`"",
+            '```'
+          )
+          $releaseNotes = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD "release_notes.md"), $releaseNotes, (New-Object System.Text.UTF8Encoding $false))
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: "HG Prism ${{ github.ref_name }}"
+          body_path: release_notes.md
+          generate_release_notes: false
           files: |
             target/release/HGPrism.exe
             target/release/HGPrism.exe.sha256

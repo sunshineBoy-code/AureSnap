@@ -507,7 +507,7 @@ impl ScrollController {
             .stitcher
             .take()
             .and_then(|s| s.into_image())
-            .or_else(|| capture_region_gdi(self.region).ok());
+            .or_else(|| crate::capture::capture_region(self.region).ok());
 
         let action = match img {
             Some(image) => match kind {
@@ -1009,7 +1009,7 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
         return;
     }
 
-    let captured = capture_region_gdi(region);
+    let captured = crate::capture::capture_region(region);
 
     let (should_scroll, ui_sync) = match cell.try_borrow_mut() {
         Ok(mut st) => {

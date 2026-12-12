@@ -153,8 +153,8 @@ fn build_version_info() -> Vec<u8> {
             "FileDescription",
             "HG Prism — 极速原生截图·贴图·OCR·长截图·翻译工具",
         ),
-        ("FileVersion", "1.0.1.0"),
-        ("ProductVersion", "1.0.1.0"),
+        ("FileVersion", "1.0.2.0"),
+        ("ProductVersion", "1.0.2.0"),
         ("OriginalFilename", "HGPrism.exe"),
         ("InternalName", "HGPrism"),
     ];
@@ -212,7 +212,7 @@ fn build_version_info() -> Vec<u8> {
 
     // VS_FIXEDFILEINFO (52 bytes)
     let ver_ms: u32 = 1 << 16; // 1.0
-    let ver_ls: u32 = 1 << 16; // 1.0 (1.0.1.0)
+    let ver_ls: u32 = 2 << 16; // 2.0 (1.0.2.0)
     let fixed_fields: [u32; 13] = [
         0xFEEF_04BD, // dwSignature
         0x0001_0000, // dwStrucVersion

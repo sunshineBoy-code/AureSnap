@@ -1,11 +1,19 @@
 //! DXGI Desktop Duplication screen capture backend (multi-monitor, persistent cache & HDR aware).
 
 use std::cell::RefCell;
+use std::mem::size_of;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
@@ -38,19 +46,30 @@ const SUPPORTED_DUPLICATION_FORMATS: [DXGI_FORMAT; 2] = [
     DXGI_FORMAT_R16G16B16A16_FLOAT,
 ];
 
-/// Exposure multiplier for scRGB linear values (where 1.0 = 80 nits and
-/// typical Windows HDR SDR content white is ~2.5–3.0, i.e. 200–240 nits).
-const HDR_EXPOSURE: f32 = 0.5;
-/// Extended Reinhard white point after exposure scaling (`W = 1.75` => scRGB `3.5` = 280 nits
-/// reaches pure white while preserving SDR desktop midtones/darks accurately).
-const HDR_WHITE_POINT_SQ: f32 = 1.75 * 1.75;
+/// Default Windows HDR SDR content white level (`2500` == 2.5x * 80 nits = 200 nits)
+/// used when `DisplayConfigGetDeviceInfo(GET_SDR_WHITE_LEVEL)` is unavailable.
+const DEFAULT_SDR_WHITE_LEVEL: u32 = 2500;
+const DEFAULT_SDR_WHITE_SCALE: f32 = 2.5;
+/// Linear normalized knee below which SDR content is preserved 1:1 with zero distortion.
+/// Above `HDR_SOFT_KNEE`, a C1-continuous soft-shoulder rolloff compresses SDR white
+/// (`n = 1.0`) to clean non-clipped white (~250/255) and HDR highlights (`n = 2.0..8.0`)
+/// smoothly into `253..255`.
+const HDR_SOFT_KNEE: f32 = 0.92;
+const HDR_SOFT_HEADROOM: f32 = 1.0 - HDR_SOFT_KNEE;
+/// Refresh interval for re-querying per-monitor Windows HDR SDR white levels so live
+/// changes to the Windows "SDR content brightness" slider take effect without restarting.
+const SDR_WHITE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const HDR_LUT_CACHE_LIMIT: usize = 16;
 
 struct CachedOutput {
     duplication: IDXGIOutputDuplication,
+    device_name: [u16; 32],
     bounds: RectI,
     staging: Option<ID3D11Texture2D>,
     format: DXGI_FORMAT,
     has_valid_frame: bool,
+    sdr_white_level: u32,
+    sdr_white_queried_at: Instant,
 }
 
 struct CachedAdapter {
@@ -158,9 +177,131 @@ pub fn capture_dxgi() -> Result<CapturedImage, String> {
     })
 }
 
+/// Captures a specific screen region (in virtual desktop coordinates) via the cached
+/// DXGI Desktop Duplication session and crops cleanly to `region`.
+pub fn capture_region_dxgi(region: RectI) -> Result<CapturedImage, String> {
+    let r = region.normalized();
+    if r.is_empty() {
+        return Err(format!(
+            "cannot capture empty region: {}x{}",
+            r.width(),
+            r.height()
+        ));
+    }
+
+    let full = capture_dxgi()?;
+    let local = RectI::new(
+        r.left.saturating_sub(full.origin_x),
+        r.top.saturating_sub(full.origin_y),
+        r.right.saturating_sub(full.origin_x),
+        r.bottom.saturating_sub(full.origin_y),
+    );
+    let cropped = full
+        .crop(local)
+        .ok_or_else(|| "requested region lies outside DXGI virtual desktop".to_string())?;
+    if cropped.width != r.width() as u32 || cropped.height != r.height() as u32 {
+        return Err(format!(
+            "DXGI cropped dimensions ({}x{}) did not match requested region ({}x{})",
+            cropped.width,
+            cropped.height,
+            r.width(),
+            r.height()
+        ));
+    }
+    Ok(cropped)
+}
+
+fn utf16_z_slice(buf: &[u16]) -> &[u16] {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    &buf[..end]
+}
+
+/// Queries the Windows Display Configuration API for every active monitor's
+/// `(GDI DeviceName, SDRWhiteLevel)` where `1000` == 80 nits.
+fn query_all_sdr_white_levels() -> Vec<(Vec<u16>, u32)> {
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    let size_err = unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+    };
+    if size_err != ERROR_SUCCESS || num_paths == 0 {
+        return Vec::new();
+    }
+
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+    let query_err = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut num_paths,
+            paths.as_mut_ptr(),
+            &mut num_modes,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if query_err != ERROR_SUCCESS {
+        return Vec::new();
+    }
+
+    let mut results = Vec::with_capacity(num_paths as usize);
+    for path in &paths[..num_paths as usize] {
+        let mut source_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        source_name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source_name.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+        source_name.header.adapterId = path.sourceInfo.adapterId;
+        source_name.header.id = path.sourceInfo.id;
+
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source_name.header) } != 0 {
+            continue;
+        }
+
+        let mut sdr_white = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
+        sdr_white.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        sdr_white.header.size = size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32;
+        sdr_white.header.adapterId = path.targetInfo.adapterId;
+        sdr_white.header.id = path.targetInfo.id;
+
+        if unsafe { DisplayConfigGetDeviceInfo(&mut sdr_white.header) } != 0 {
+            continue;
+        }
+        if sdr_white.SDRWhiteLevel == 0 {
+            continue;
+        }
+
+        let name = utf16_z_slice(&source_name.viewGdiDeviceName).to_vec();
+        if !name.is_empty() {
+            results.push((name, sdr_white.SDRWhiteLevel));
+        }
+    }
+
+    results
+}
+
+fn lookup_sdr_white_level(table: &[(Vec<u16>, u32)], device_name: &[u16; 32]) -> u32 {
+    let target = utf16_z_slice(device_name);
+    table
+        .iter()
+        .find(|(name, _)| name.as_slice() == target)
+        .map(|(_, level)| *level)
+        .unwrap_or(DEFAULT_SDR_WHITE_LEVEL)
+}
+
+/// Converts Windows `DISPLAYCONFIG_SDR_WHITE_LEVEL.SDRWhiteLevel` (`1000` == 80 nits)
+/// into the linear scRGB SDR white scale factor clamped to `[1.0, 6.0]`.
+#[inline]
+pub(crate) fn sdr_white_level_to_scale(sdr_white_level: u32) -> f32 {
+    if sdr_white_level == 0 {
+        return DEFAULT_SDR_WHITE_SCALE;
+    }
+    (sdr_white_level as f32 / 1000.0).clamp(1.0, 6.0)
+}
+
 fn build_session() -> Result<DxgiSession, String> {
     let factory: IDXGIFactory1 =
         unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+    let sdr_table = query_all_sdr_white_levels();
+    let queried_at = Instant::now();
 
     let mut adapters: Vec<CachedAdapter> = Vec::new();
     let mut min_left = i32::MAX;
@@ -177,7 +318,7 @@ fn build_session() -> Result<DxgiSession, String> {
         };
         adapter_idx += 1;
 
-        let mut attached_outputs: Vec<(IDXGIOutput, RectI)> = Vec::new();
+        let mut attached_outputs: Vec<(IDXGIOutput, [u16; 32], RectI)> = Vec::new();
         let mut output_idx = 0u32;
         loop {
             let output = match unsafe { adapter.EnumOutputs(output_idx) } {
@@ -208,7 +349,7 @@ fn build_session() -> Result<DxgiSession, String> {
             min_top = min_top.min(bounds.top);
             max_right = max_right.max(bounds.right);
             max_bottom = max_bottom.max(bounds.bottom);
-            attached_outputs.push((output, bounds));
+            attached_outputs.push((output, desc.DeviceName, bounds));
         }
 
         if attached_outputs.is_empty() {
@@ -217,14 +358,18 @@ fn build_session() -> Result<DxgiSession, String> {
 
         let (device, context) = create_d3d11_device(&adapter)?;
         let mut cached_outputs = Vec::with_capacity(attached_outputs.len());
-        for (output, bounds) in attached_outputs {
+        for (output, device_name, bounds) in attached_outputs {
             let duplication = create_duplication(&output, &device)?;
+            let sdr_white_level = lookup_sdr_white_level(&sdr_table, &device_name);
             cached_outputs.push(CachedOutput {
                 duplication,
+                device_name,
                 bounds,
                 staging: None,
                 format: DXGI_FORMAT_UNKNOWN,
                 has_valid_frame: false,
+                sdr_white_level,
+                sdr_white_queried_at: queried_at,
             });
         }
 
@@ -318,6 +463,25 @@ fn capture_with_session(session: &mut DxgiSession) -> Result<CapturedImage, Stri
     let mut bgra = vec![0u8; total_bytes];
     for px in bgra.as_chunks_mut::<4>().0 {
         px[3] = 0xFF;
+    }
+
+    // Refresh per-monitor SDR white levels periodically when any cached output is HDR
+    // so live adjustments to Windows' "SDR content brightness" slider take effect.
+    let needs_sdr_refresh = session.adapters.iter().any(|adapter| {
+        adapter.outputs.iter().any(|o| {
+            o.format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                && o.sdr_white_queried_at.elapsed() >= SDR_WHITE_REFRESH_INTERVAL
+        })
+    });
+    if needs_sdr_refresh {
+        let sdr_table = query_all_sdr_white_levels();
+        let now = Instant::now();
+        for adapter in &mut session.adapters {
+            for output in &mut adapter.outputs {
+                output.sdr_white_level = lookup_sdr_white_level(&sdr_table, &output.device_name);
+                output.sdr_white_queried_at = now;
+            }
+        }
     }
 
     for adapter in &mut session.adapters {
@@ -666,6 +830,7 @@ fn blit_staging_to_bgra(
             dst_width as usize,
             dst_height as usize,
             dst_bgra,
+            sdr_white_level_to_scale(output.sdr_white_level),
         ),
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => blit_mapped_output(
             mapped.pData as *const u8,
@@ -718,13 +883,19 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | f32_exp | f32_mant)
 }
 
-/// Tone-maps a single linear scRGB HDR channel into an sRGB-encoded `u8`.
+/// Tone-maps a single linear scRGB HDR channel into an sRGB-encoded `u8`, calibrated
+/// against the monitor's Windows `sdr_white_scale` (`SDRWhiteLevel / 1000.0`, where
+/// `1.0` = 80 nits, `2.5` = 200 nits, `5.0` = 400 nits).
 ///
-/// Applies exposure scaling + Extended Reinhard tone mapping followed by the
-/// standard IEC 61966-2-1 linear-to-sRGB transfer curve. Clamps NaN and negative
-/// wide-gamut values to `0`, and `+Inf` to `255`.
+/// - Normalizes `n = linear_scrgb / sdr_white_scale`.
+/// - For `n <= 0.92`: preserves exact 1:1 linear SDR response so Windows desktop UI,
+///   text, and midtones render identically regardless of the Windows SDR brightness slider.
+/// - For `n > 0.92`: applies a C1-continuous soft-shoulder rolloff so SDR white (`n = 1.0`)
+///   maps cleanly to bright non-clipped white (`~250/255`) while HDR highlights (`n = 2.0..8.0`)
+///   compress smoothly into `253..255`.
+/// - Clamps NaN and negative wide-gamut values to `0`, and `+Inf` to `255`.
 #[inline]
-pub(crate) fn tone_map_scrgb_to_srgb_u8(linear_scrgb: f32) -> u8 {
+pub(crate) fn tone_map_scrgb_with_sdr_white(linear_scrgb: f32, sdr_white_scale: f32) -> u8 {
     if linear_scrgb.is_nan() || linear_scrgb <= 0.0 {
         return 0;
     }
@@ -732,8 +903,19 @@ pub(crate) fn tone_map_scrgb_to_srgb_u8(linear_scrgb: f32) -> u8 {
         return 255;
     }
 
-    let x = linear_scrgb * HDR_EXPOSURE;
-    let mapped = (x * (1.0 + x / HDR_WHITE_POINT_SQ)) / (1.0 + x);
+    let scale = if sdr_white_scale.is_finite() && sdr_white_scale > 0.0 {
+        sdr_white_scale.clamp(1.0, 6.0)
+    } else {
+        DEFAULT_SDR_WHITE_SCALE
+    };
+
+    let n = linear_scrgb / scale;
+    let mapped = if n <= HDR_SOFT_KNEE {
+        n
+    } else {
+        let d = n - HDR_SOFT_KNEE;
+        HDR_SOFT_KNEE + HDR_SOFT_HEADROOM * (d / (HDR_SOFT_HEADROOM + d))
+    };
     let c = mapped.clamp(0.0, 1.0);
 
     let srgb = if c <= 0.003_130_8 {
@@ -745,23 +927,53 @@ pub(crate) fn tone_map_scrgb_to_srgb_u8(linear_scrgb: f32) -> u8 {
     (srgb * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
-/// Returns a lazily-initialized 64 KiB lookup table mapping every possible IEEE-754
-/// `f16` bit pattern (`u16`) directly to its exact tone-mapped sRGB `u8` value.
-fn hdr_f16_to_srgb_lut() -> &'static [u8; 65536] {
-    static LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let mut table = vec![0u8; 65536].into_boxed_slice();
-        for (bits, slot) in table.iter_mut().enumerate() {
-            *slot = tone_map_scrgb_to_srgb_u8(f16_to_f32(bits as u16));
+type HdrLut = Arc<[u8; 65536]>;
+
+/// Returns a cached 64 KiB lookup table mapping every possible IEEE-754 `f16` bit
+/// pattern (`u16`) directly to its exact tone-mapped sRGB `u8` value for the given
+/// quantized `sdr_white_scale`.
+fn hdr_f16_to_srgb_lut(sdr_white_scale: f32) -> HdrLut {
+    static LUT_CACHE: OnceLock<Mutex<Vec<(u32, HdrLut)>>> = OnceLock::new();
+
+    let scale = if sdr_white_scale.is_finite() && sdr_white_scale > 0.0 {
+        sdr_white_scale.clamp(1.0, 6.0)
+    } else {
+        DEFAULT_SDR_WHITE_SCALE
+    };
+    let key = (scale * 1000.0).round() as u32;
+    let cache = LUT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, lut)) = guard.iter().find(|(k, _)| *k == key) {
+            return Arc::clone(lut);
         }
-        table
-            .try_into()
-            .expect("65536-element HDR LUT conversion cannot fail")
-    })
+    }
+
+    let mut table = vec![0u8; 65536].into_boxed_slice();
+    let quantized_scale = key as f32 / 1000.0;
+    for (bits, slot) in table.iter_mut().enumerate() {
+        *slot = tone_map_scrgb_with_sdr_white(f16_to_f32(bits as u16), quantized_scale);
+    }
+    let boxed: Box<[u8; 65536]> = table
+        .try_into()
+        .expect("65536-element HDR LUT conversion cannot fail");
+    let lut: Arc<[u8; 65536]> = Arc::from(boxed);
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = guard.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(existing);
+    }
+    if guard.len() >= HDR_LUT_CACHE_LIMIT {
+        guard.remove(0);
+    }
+    guard.push((key, Arc::clone(&lut)));
+    lut
 }
 
 /// Converts a mapped `DXGI_FORMAT_R16G16B16A16_FLOAT` HDR surface (8 bytes/pixel:
-/// IEEE-754 f16 RGBA in scRGB linear space) into opaque `BGRA8` pixels in `dst_bgra`.
+/// IEEE-754 f16 RGBA in scRGB linear space) into opaque `BGRA8` pixels in `dst_bgra`,
+/// calibrated with the monitor's `sdr_white_scale`.
 ///
 /// Returns `true` if any written pixel has a non-zero RGB channel.
 #[allow(clippy::too_many_arguments)]
@@ -775,8 +987,9 @@ pub(crate) fn hdr_rgba16f_to_bgra8(
     dst_w: usize,
     dst_h: usize,
     dst_bgra: &mut [u8],
+    sdr_white_scale: f32,
 ) -> bool {
-    let lut = hdr_f16_to_srgb_lut();
+    let lut = hdr_f16_to_srgb_lut(sdr_white_scale);
     let copy_w = src_w.min(dst_w.saturating_sub(dst_offset_x));
     let copy_h = src_h.min(dst_h.saturating_sub(dst_offset_y));
     let dst_stride = dst_w * 4;
@@ -950,26 +1163,80 @@ mod tests {
 
     #[test]
     fn tone_map_scrgb_handles_clamping_and_monotonicity() {
-        // Clamping: negative, zero, -Inf, NaN -> 0; +Inf and very bright HDR -> 255.
-        assert_eq!(tone_map_scrgb_to_srgb_u8(0.0), 0);
-        assert_eq!(tone_map_scrgb_to_srgb_u8(-0.5), 0);
-        assert_eq!(tone_map_scrgb_to_srgb_u8(f32::NEG_INFINITY), 0);
-        assert_eq!(tone_map_scrgb_to_srgb_u8(f32::NAN), 0);
-        assert_eq!(tone_map_scrgb_to_srgb_u8(f32::INFINITY), 255);
-        assert_eq!(tone_map_scrgb_to_srgb_u8(10.0), 255);
+        let scale = DEFAULT_SDR_WHITE_SCALE; // 2.5 (200 nits)
+        // Clamping: negative, zero, -Inf, NaN -> 0; +Inf and extreme HDR -> 255.
+        assert_eq!(tone_map_scrgb_with_sdr_white(0.0, scale), 0);
+        assert_eq!(tone_map_scrgb_with_sdr_white(-0.5, scale), 0);
+        assert_eq!(tone_map_scrgb_with_sdr_white(f32::NEG_INFINITY, scale), 0);
+        assert_eq!(tone_map_scrgb_with_sdr_white(f32::NAN, scale), 0);
+        assert_eq!(tone_map_scrgb_with_sdr_white(f32::INFINITY, scale), 255);
+        assert_eq!(tone_map_scrgb_with_sdr_white(20.0, scale), 255);
 
         // Strict monotonic increase across SDR-to-HDR luminance ramp.
-        let v_dark = tone_map_scrgb_to_srgb_u8(0.05);
-        let v_mid = tone_map_scrgb_to_srgb_u8(0.5);
-        let v_sdr_ref = tone_map_scrgb_to_srgb_u8(1.0);
-        let v_sdr_desktop = tone_map_scrgb_to_srgb_u8(2.5);
-        let v_hdr_peak = tone_map_scrgb_to_srgb_u8(4.0);
+        let v_dark = tone_map_scrgb_with_sdr_white(0.05, scale);
+        let v_mid = tone_map_scrgb_with_sdr_white(0.5, scale);
+        let v_sdr_ref = tone_map_scrgb_with_sdr_white(1.25, scale);
+        let v_sdr_white = tone_map_scrgb_with_sdr_white(2.5, scale);
+        let v_hdr_peak = tone_map_scrgb_with_sdr_white(10.0, scale);
 
         assert!(v_dark > 0 && v_dark < v_mid);
         assert!(v_mid < v_sdr_ref);
-        assert!(v_sdr_ref < v_sdr_desktop);
-        assert!(v_sdr_desktop < v_hdr_peak);
+        assert!(v_sdr_ref < v_sdr_white);
+        assert!(v_sdr_white < v_hdr_peak);
         assert_eq!(v_hdr_peak, 255);
+    }
+
+    #[test]
+    fn tone_map_scrgb_with_sdr_white_is_consistent_across_sdr_slider_levels() {
+        // Test low (80 nits), medium (200 nits), and high (400 nits) Windows SDR white levels.
+        let levels = [1.0_f32, 2.5_f32, 5.0_f32];
+        let mut sdr_white_outputs = Vec::new();
+        let mut mid_gray_outputs = Vec::new();
+
+        for scale in levels {
+            // Exact SDR white (linear_scrgb == scale => n == 1.0) maps consistently to clean bright
+            // non-clipped white (~250/255) across every Windows SDR brightness slider position.
+            let white = tone_map_scrgb_with_sdr_white(scale, scale);
+            assert!(
+                (248..=252).contains(&white),
+                "expected clean non-clipped SDR white (248..=252) for scale={scale}, got {white}"
+            );
+            sdr_white_outputs.push(white);
+
+            // Linear 50% SDR gray (n == 0.5 <= 0.92) stays exact 1:1 sRGB (~188) at all levels.
+            let mid = tone_map_scrgb_with_sdr_white(0.5 * scale, scale);
+            assert_eq!(mid, 188, "expected exact 1:1 sRGB mid-gray for scale={scale}");
+            mid_gray_outputs.push(mid);
+
+            // HDR highlights above SDR white (n = 2.0 and n = 6.0) compress cleanly into 253..=255.
+            let hdr_2x = tone_map_scrgb_with_sdr_white(2.0 * scale, scale);
+            let hdr_6x = tone_map_scrgb_with_sdr_white(6.0 * scale, scale);
+            assert!(
+                hdr_2x > white && hdr_2x >= 253,
+                "expected HDR 2x highlight above SDR white for scale={scale}, got {hdr_2x}"
+            );
+            assert_eq!(hdr_6x, 255);
+        }
+
+        // All slider positions produce identical SDR white & mid-gray sRGB output.
+        assert!(sdr_white_outputs.windows(2).all(|w| w[0] == w[1]));
+        assert!(mid_gray_outputs.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn sdr_white_level_to_scale_clamps_and_falls_back() {
+        assert_eq!(sdr_white_level_to_scale(0), DEFAULT_SDR_WHITE_SCALE);
+        assert_eq!(sdr_white_level_to_scale(500), 1.0);
+        assert_eq!(sdr_white_level_to_scale(1000), 1.0);
+        assert_eq!(sdr_white_level_to_scale(2500), 2.5);
+        assert_eq!(sdr_white_level_to_scale(5000), 5.0);
+        assert_eq!(sdr_white_level_to_scale(9000), 6.0);
+    }
+
+    #[test]
+    fn capture_region_dxgi_rejects_empty_rect() {
+        assert!(capture_region_dxgi(RectI::new(10, 10, 10, 50)).is_err());
+        assert!(capture_region_dxgi(RectI::new(10, 50, 50, 50)).is_err());
     }
 
     fn encode_rgba16f_pixel(r: u16, g: u16, b: u16, a: u16) -> [u8; 8] {
@@ -983,13 +1250,14 @@ mod tests {
 
     #[test]
     fn hdr_rgba16f_to_bgra8_converts_swizzles_pads_and_forces_opaque_alpha() {
+        let scale = DEFAULT_SDR_WHITE_SCALE; // 2.5 (200 nits)
         // 2x2 HDR source with row pitch = 20 bytes (16 bytes pixels + 4 bytes padding).
-        // (0,0): R=4.0 (0x4400), G=0.5 (0x3800), B=0.0 (0x0000), A=0.0
+        // (0,0): R=16.0 (0x4C00), G=0.5 (0x3800), B=0.0 (0x0000), A=0.0
         // (1,0): R=-1.0 (0xBC00), G=NaN (0x7E00), B=+Inf (0x7C00), A=0.5
         // (0,1): R=2.5 (0x4100), G=2.5 (0x4100), B=2.5 (0x4100), A=0.0
         // (1,1): R=0.0 (0x0000), G=1.0 (0x3C00), B=0.25 (0x3400), A=1.0
         let mut src = [0xCCu8; 40];
-        src[0..8].copy_from_slice(&encode_rgba16f_pixel(0x4400, 0x3800, 0x0000, 0x0000));
+        src[0..8].copy_from_slice(&encode_rgba16f_pixel(0x4C00, 0x3800, 0x0000, 0x0000));
         src[8..16].copy_from_slice(&encode_rgba16f_pixel(0xBC00, 0x7E00, 0x7C00, 0x3800));
         src[20..28].copy_from_slice(&encode_rgba16f_pixel(0x4100, 0x4100, 0x4100, 0x0000));
         src[28..36].copy_from_slice(&encode_rgba16f_pixel(0x0000, 0x3C00, 0x3400, 0x3C00));
@@ -1010,27 +1278,31 @@ mod tests {
             3,
             3,
             &mut dst,
+            scale,
         );
         assert!(has_nonzero);
 
         // Untouched border pixel (0,0) remains opaque black
         assert_eq!(&dst[0..4], &[0, 0, 0, 255]);
 
-        // (1,1) -> R=4.0 -> 255, G=0.5 -> tone_map(0.5), B=0.0 -> 0, A=255
+        // (1,1) -> R=16.0 -> 255, G=0.5 -> tone_map(0.5, scale), B=0.0 -> 0, A=255
         let idx_1_1 = (3 + 1) * 4;
         assert_eq!(
             &dst[idx_1_1..idx_1_1 + 4],
-            &[0, tone_map_scrgb_to_srgb_u8(0.5), 255, 255]
+            &[0, tone_map_scrgb_with_sdr_white(0.5, scale), 255, 255]
         );
 
         // (2,1) -> R=-1.0 -> 0, G=NaN -> 0, B=+Inf -> 255, A=255 (verifies RGBA -> BGRA swizzle)
         let idx_2_1 = (3 + 2) * 4;
         assert_eq!(&dst[idx_2_1..idx_2_1 + 4], &[255, 0, 0, 255]);
 
-        // (1,2) -> neutral Windows SDR desktop white (2.5, 2.5, 2.5) -> bright neutral gray/white
+        // (1,2) -> neutral Windows SDR desktop white (2.5, 2.5, 2.5) -> clean bright white (~250)
         let idx_1_2 = (2 * 3 + 1) * 4;
-        let expected_white = tone_map_scrgb_to_srgb_u8(2.5);
-        assert!(expected_white >= 220, "expected bright SDR white, got {expected_white}");
+        let expected_white = tone_map_scrgb_with_sdr_white(2.5, scale);
+        assert!(
+            (248..=252).contains(&expected_white),
+            "expected clean bright SDR white, got {expected_white}"
+        );
         assert_eq!(
             &dst[idx_1_2..idx_1_2 + 4],
             &[expected_white, expected_white, expected_white, 255]
@@ -1052,7 +1324,18 @@ mod tests {
         src[8..16].copy_from_slice(&encode_rgba16f_pixel(0xBC00, 0xFC00, 0x0000, 0x0000));
         let mut dst = vec![0u8; 16];
 
-        let has_nonzero = hdr_rgba16f_to_bgra8(src.as_ptr(), 16, 2, 2, 0, 0, 2, 2, &mut dst);
+        let has_nonzero = hdr_rgba16f_to_bgra8(
+            src.as_ptr(),
+            16,
+            2,
+            2,
+            0,
+            0,
+            2,
+            2,
+            &mut dst,
+            DEFAULT_SDR_WHITE_SCALE,
+        );
         assert!(!has_nonzero);
         for px in dst.as_chunks::<4>().0 {
             assert_eq!(px, &[0, 0, 0, 255]);
