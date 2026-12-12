@@ -579,12 +579,7 @@ fn dispatch_scroll_action(
             }
         }
         Ok(ScrollCaptureAction::SaveToFile(img)) => {
-            // Keep RefCell unborrowed across the modal Save As dialog.
-            if let Some(path) = tray::show_save_image_dialog(hwnd, &cfg.default_save_format) {
-                if let Err(err) = tray::save_image_to_file(&img, &path, cfg.jpeg_quality) {
-                tray::show_balloon_tip(hwnd, "截图保存失败", &err);
-            }
-            }
+            tray::save_with_retry(hwnd, &img, &cfg.default_save_format, cfg.jpeg_quality);
         }
         Ok(ScrollCaptureAction::PinToScreen {
             image,
@@ -612,11 +607,14 @@ fn trigger_scroll_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
     };
 
     let detector = WindowDetector::snapshot(None);
-    let selected_region = match capture::capture_virtual_screen() {
-        Ok(screen) => overlay::run_scroll_region_selector(screen, detector, &cfg)
-            .ok()
-            .flatten(),
-        Err(_) => None,
+    let selected_region = match capture::capture_virtual_screen()
+        .and_then(|screen| overlay::run_scroll_region_selector(screen, detector, &cfg))
+    {
+        Ok(region) => region,
+        Err(err) => {
+            tray::show_balloon_tip(hwnd, "无法启动滚动截图", &err);
+            None
+        }
     };
 
     let scroll_result = selected_region.map(|region| scroll::run_scroll_capture(region, &cfg));
@@ -645,10 +643,14 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
     // Snapshot windows and capture desktop before creating the overlay window,
     // with no RefCell borrow held across the modal overlay message loop.
     let detector = WindowDetector::snapshot(None);
-    let action = match capture::capture_virtual_screen() {
-        Ok(screen) => overlay::run_capture_overlay(screen, detector, &cfg)
-            .unwrap_or(OverlayAction::Cancelled),
-        Err(_) => OverlayAction::Cancelled,
+    let action = match capture::capture_virtual_screen()
+        .and_then(|screen| overlay::run_capture_overlay(screen, detector, &cfg))
+    {
+        Ok(action) => action,
+        Err(err) => {
+            tray::show_balloon_tip(hwnd, "无法启动截图", &err);
+            OverlayAction::Cancelled
+        }
     };
 
     if let OverlayAction::StartScrollCapture { region_screen } = action {
@@ -673,12 +675,7 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
             }
         }
         OverlayAction::SaveToFile(img) => {
-            // Keep RefCell unborrowed across the modal Save As dialog.
-            if let Some(path) = tray::show_save_image_dialog(hwnd, &cfg.default_save_format) {
-                if let Err(err) = tray::save_image_to_file(&img, &path, cfg.jpeg_quality) {
-                tray::show_balloon_tip(hwnd, "截图保存失败", &err);
-            }
-            }
+            tray::save_with_retry(hwnd, &img, &cfg.default_save_format, cfg.jpeg_quality);
         }
         OverlayAction::PinToScreen {
             image,
@@ -696,11 +693,7 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
             image,
             auto_translate,
         } => {
-            let text = match ocr::recognize_image(&image, &cfg.ocr_language) {
-                Ok(t) if !t.trim().is_empty() => t,
-                Ok(_) => "未识别到文字".to_string(),
-                Err(err) => format!("OCR 识别失败：{err}"),
-            };
+            let (text, auto_translate) = crate::ocr::display_result(ocr::recognize_image(&image, &cfg.ocr_language), auto_translate);
             ui::result_window::show_ocr_result_window(hwnd, text, auto_translate, cfg);
         }
         OverlayAction::StartScrollCapture { .. } => {}

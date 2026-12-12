@@ -941,20 +941,15 @@ fn pin_copy_to_clipboard(cell: &RefCell<PinWindowState>, text: Option<&str>) {
 }
 
 fn pin_save_as(hwnd: HWND, cell: &RefCell<PinWindowState>) {
-    let (img, owner, default_format, jpeg_quality) = match cell.try_borrow() {
+    let (img, default_format, jpeg_quality) = match cell.try_borrow() {
         Ok(state) => (
             state.transformed_image(),
-            state.owner_hwnd,
             state.default_save_format.clone(),
             state.jpeg_quality,
         ),
         Err(_) => return,
     };
-    if let Some(path) = tray::show_save_image_dialog(hwnd, &default_format) {
-        if let Err(err) = tray::save_image_to_file(&img, &path, jpeg_quality) {
-            tray::show_balloon_tip(owner, "贴图保存失败", &err);
-        }
-    }
+    tray::save_with_retry(hwnd, &img, &default_format, jpeg_quality);
 }
 
 fn pin_run_ocr(hwnd: HWND, cell: &RefCell<PinWindowState>, auto_translate: bool) {
@@ -971,11 +966,7 @@ fn pin_run_ocr(hwnd: HWND, cell: &RefCell<PinWindowState>, auto_translate: bool)
         ),
         Err(_) => return,
     };
-    let text = match crate::ocr::recognize_image(&img, &cfg.ocr_language) {
-        Ok(t) if !t.trim().is_empty() => t,
-        Ok(_) => "未识别到文字".to_string(),
-        Err(err) => format!("OCR 识别失败：{err}"),
-    };
+    let (text, auto_translate) = crate::ocr::display_result(crate::ocr::recognize_image(&img, &cfg.ocr_language), auto_translate);
     crate::ui::result_window::show_ocr_result_window(owner_hwnd, text, auto_translate, cfg);
 }
 

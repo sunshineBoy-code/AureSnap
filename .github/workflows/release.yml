@@ -14,7 +14,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,7 +57,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $PWD "release_notes.md"), $releaseNotes, (New-Object System.Text.UTF8Encoding $false))
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: "HG Prism ${{ github.ref_name }}"
           body_path: release_notes.md

@@ -105,7 +105,6 @@ impl ScrollStitcher {
         let (sticky_top, sticky_bottom) = detect_sticky_margins(prev, &frame, &coarse_cols);
         let h = frame.height;
         let content_end = h.saturating_sub(sticky_bottom);
-        let content_h = content_end.saturating_sub(sticky_top);
 
         if let Some(dy) = find_best_shift(
             prev,
@@ -136,16 +135,7 @@ impl ScrollStitcher {
             };
         }
 
-        // No reliable overlap found (e.g. user jumped more than one full viewport).
-        // Conservatively append the interior content rows if within `max_height`.
-        let remaining = self.max_height.saturating_sub(self.total_height);
-        if remaining > 0 && content_h > 0 {
-            let to_add = content_h.min(remaining);
-            self.append_with_footer(&frame, sticky_top, to_add, sticky_bottom);
-            self.prev_frame = Some(frame);
-            self.frame_count += 1;
-        }
-
+        // Keep the last matched frame and canvas for manual realignment.
         StitchOutcome::NoOverlap {
             total_height: self.total_height,
         }
@@ -792,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn no_overlap_appends_conservatively_within_cap_and_empty_returns_none() {
+    fn no_overlap_preserves_canvas_and_previous_frame() {
         let empty = ScrollStitcher::new(1000);
         assert!(empty.into_image().is_none());
 
@@ -807,10 +797,10 @@ mod tests {
             StitchOutcome::FirstFrame
         );
         let outcome = stitcher.push_frame(slice_frame(&doc_b, width, 0, viewport_h, 0, 0));
-        assert_eq!(outcome, StitchOutcome::NoOverlap { total_height: 240 });
+        assert_eq!(outcome, StitchOutcome::NoOverlap { total_height: 150 });
 
         let img = stitcher.into_image().expect("stitched no-overlap image");
-        assert_eq!(img.height, 240);
-        assert_eq!(img.bgra.len(), (width as usize) * 240 * 4);
+        assert_eq!(img.height, viewport_h);
+        assert_eq!(img.bgra, slice_frame(&doc_a, width, 0, viewport_h, 0, 0).bgra);
     }
 }
