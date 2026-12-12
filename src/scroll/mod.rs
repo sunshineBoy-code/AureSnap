@@ -111,6 +111,8 @@ enum ScrollMode {
     Paused,
     ReachedBottom,
     HeightLimit,
+    CaptureFailed,
+    NoOverlap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +403,8 @@ fn format_status_text(
         ScrollMode::Paused => {
             format!("已暂停（可手动滚动） · {} 帧 · {}×{}", frame_count, dims.0, dims.1)
         }
+        ScrollMode::CaptureFailed => "截图失败，已暂停 · 按空格重试".into(),
+        ScrollMode::NoOverlap => "无法拼接，已暂停 · 请向上滚动至画面重叠后按空格继续".into(),
         ScrollMode::HeightLimit => format!(
             "已达高度上限（{} 像素），请保存后分段截图",
             dims.1
@@ -424,7 +428,7 @@ fn format_status_text(
 fn border_color_for_mode(mode: ScrollMode) -> COLORREF {
     match mode {
         ScrollMode::Running => COLOR_BORDER_ACTIVE,
-        ScrollMode::Paused => COLOR_BORDER_PAUSED,
+        ScrollMode::Paused | ScrollMode::CaptureFailed | ScrollMode::NoOverlap => COLOR_BORDER_PAUSED,
         ScrollMode::ReachedBottom | ScrollMode::HeightLimit => COLOR_BORDER_DONE,
     }
 }
@@ -478,6 +482,7 @@ struct ScrollController {
     delay_ms: u32,
     max_frames: usize,
     first_tick_done: bool,
+    capture_failures: u8,
     unchanged_streak: u32,
     reached_max_frames: bool,
     prev_keys: KeyPollState,
@@ -499,7 +504,7 @@ impl ScrollController {
         match self.mode {
             ScrollMode::HeightLimit => "已达上限",
             ScrollMode::Running => "暂停 (Space)",
-            ScrollMode::Paused | ScrollMode::ReachedBottom => "继续 (Space)",
+            ScrollMode::Paused | ScrollMode::CaptureFailed | ScrollMode::NoOverlap | ScrollMode::ReachedBottom => "继续 (Space)",
         }
     }
 
@@ -536,12 +541,13 @@ impl ScrollController {
             ScrollMode::Running => {
                 self.mode = ScrollMode::Paused;
             }
-            ScrollMode::Paused | ScrollMode::ReachedBottom => {
+            ScrollMode::Paused | ScrollMode::CaptureFailed | ScrollMode::NoOverlap | ScrollMode::ReachedBottom => {
                 if let Some(st) = self.stitcher.as_ref() {
                     if st.frame_count() >= self.max_frames {
                         self.max_frames = self.max_frames.saturating_add(10).min(200);
                     }
                 }
+                self.capture_failures = 0;
                 self.unchanged_streak = 0;
                 self.reached_max_frames = false;
                 self.mode = ScrollMode::Running;
@@ -646,6 +652,7 @@ pub fn run_scroll_capture(
         delay_ms,
         max_frames,
         first_tick_done: false,
+        capture_failures: 0,
         unchanged_streak: 0,
         reached_max_frames: false,
         prev_keys: KeyPollState::sample(),
@@ -1012,7 +1019,7 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
     }
 
     // Do not capture or scroll when already finished at bottom; wait for user action or resume.
-    if matches!(mode_before, ScrollMode::ReachedBottom | ScrollMode::HeightLimit) {
+    if !matches!(mode_before, ScrollMode::Running | ScrollMode::Paused) {
         return;
     }
 
@@ -1025,6 +1032,7 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
             }
 
             if let Ok(frame) = captured {
+                st.capture_failures = 0;
                 let outcome = st
                     .stitcher
                     .as_mut()
@@ -1036,6 +1044,9 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
                 match st.mode {
                     _ if st.stitcher.as_ref().is_some_and(ScrollStitcher::at_height_limit) => {
                         st.mode = ScrollMode::HeightLimit;
+                    }
+                    _ if matches!(outcome, StitchOutcome::NoOverlap { .. }) => {
+                        st.mode = ScrollMode::NoOverlap;
                     }
                     ScrollMode::Running => match outcome {
                         StitchOutcome::Unchanged => {
@@ -1054,13 +1065,16 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
                             }
                         }
                     },
-                    ScrollMode::Paused => {
-                        if frames >= st.max_frames {
-                            st.reached_max_frames = true;
-                            st.mode = ScrollMode::ReachedBottom;
-                        }
+                    ScrollMode::Paused if frames >= st.max_frames => {
+                        st.reached_max_frames = true;
+                        st.mode = ScrollMode::ReachedBottom;
                     }
-                    ScrollMode::ReachedBottom | ScrollMode::HeightLimit => {}
+                    _ => {}
+                }
+            } else {
+                st.capture_failures += 1;
+                if st.capture_failures >= 3 {
+                    st.mode = ScrollMode::CaptureFailed;
                 }
             }
 
@@ -1072,7 +1086,7 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
                 border_color_for_mode(st.mode),
                 st.pause_button_label(),
             );
-            (st.mode == ScrollMode::Running, sync)
+            (st.mode == ScrollMode::Running && st.capture_failures == 0, sync)
         }
         Err(_) => return,
     };
@@ -1542,6 +1556,9 @@ mod tests {
 
     #[test]
     fn status_text_formats_all_modes() {
+        for mode in [ScrollMode::NoOverlap, ScrollMode::CaptureFailed] {
+            assert!(format_status_text(mode, 2, (800, 600), false).contains("暂停"));
+        }
         let running = format_status_text(ScrollMode::Running, 3, (800, 2140), false);
         assert!(running.contains("3 帧") && running.contains("800×2140"));
 

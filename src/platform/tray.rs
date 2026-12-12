@@ -798,7 +798,7 @@ fn is_jpeg_ext(ext: &str) -> bool {
 
 /// Opens a native Windows Save File dialog configured for PNG and JPEG images.
 /// Returns the selected `PathBuf`, or `None` if the user cancelled.
-pub fn show_save_image_dialog(owner: HWND, default_format: &str) -> Option<PathBuf> {
+fn show_save_image_dialog(owner: HWND, default_format: &str) -> Result<Option<PathBuf>, String> {
     let prefer_jpeg = is_jpeg_ext(default_format);
     // Let the native dialog add the current filter's extension before overwrite checks.
     let default_name = default_save_stem();
@@ -828,7 +828,12 @@ pub fn show_save_image_dialog(owner: HWND, default_format: &str) -> Option<PathB
 
     let ok = unsafe { GetSaveFileNameW(&mut ofn) };
     if !ok.as_bool() {
-        return None;
+        let code = unsafe { windows::Win32::UI::Controls::Dialogs::CommDlgExtendedError() };
+        return if code.0 == 0 {
+            Ok(None)
+        } else {
+            Err(format!("无法打开保存窗口（错误码 0x{:X}）", code.0))
+        };
     }
 
     let end = file_buf
@@ -836,10 +841,35 @@ pub fn show_save_image_dialog(owner: HWND, default_format: &str) -> Option<PathB
         .position(|&c| c == 0)
         .unwrap_or(file_buf.len());
     if end == 0 {
-        return None;
+        return Err("未取得保存路径".into());
     }
     let path_str = String::from_utf16_lossy(&file_buf[..end]);
-    Some(PathBuf::from(path_str))
+    Ok(Some(PathBuf::from(path_str)))
+}
+
+pub fn save_with_retry(owner: HWND, img: &CapturedImage, format: &str, quality: u8) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDRETRY, MB_ICONWARNING, MB_RETRYCANCEL,
+    };
+    loop {
+        let error = match show_save_image_dialog(owner, format) {
+            Ok(Some(path)) => match save_image_to_file(img, &path, quality) {
+                Ok(()) => return,
+                Err(err) => err,
+            },
+            Ok(None) => return,
+            Err(err) => err,
+        };
+        let message = windows::core::HSTRING::from(format!(
+            "{error}\n\n选择“重试”重新选择保存位置，或取消保存。"
+        ));
+        let choice = unsafe {
+            MessageBoxW(owner, &message, w!("保存失败"), MB_RETRYCANCEL | MB_ICONWARNING)
+        };
+        if choice != IDRETRY {
+            return;
+        }
+    }
 }
 
 /// Reject unsupported extensions before writing any bytes.
