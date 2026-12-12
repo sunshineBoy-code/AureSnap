@@ -50,17 +50,24 @@ const IDC_BTN_COPY_TRANS: usize = 202;
 const IDC_BTN_TRANSLATE: usize = 203;
 const IDC_BTN_PIN: usize = 204;
 const IDC_BTN_CLOSE: usize = 205;
+const IDC_COMBO_ENGINE: usize = 301;
+const IDC_COMBO_LANG: usize = 302;
 
 const EM_SETSEL: u32 = 0x00B1;
 const EM_SETLIMITTEXT: u32 = 0x00C5;
 const BN_CLICKED_CODE: usize = 0;
+const CBS_DROPDOWNLIST: u32 = 0x0003;
+const CBN_SELCHANGE_CODE: usize = 1;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_SETCURSEL: u32 = 0x014E;
 const TRANSLATING_PLACEHOLDER: &str = "正在翻译...";
 
 /// Base logical window dimensions at 96 DPI.
 const BASE_WIDTH: i32 = 560;
-const BASE_HEIGHT: i32 = 480;
+const BASE_HEIGHT: i32 = 510;
 const MIN_WIDTH: i32 = 460;
-const MIN_HEIGHT: i32 = 360;
+const MIN_HEIGHT: i32 = 390;
 
 /// Global handoff slot for text waiting to be pinned to the desktop by the controller window.
 static PENDING_PIN_TEXT: Mutex<Option<String>> = Mutex::new(None);
@@ -95,6 +102,11 @@ pub(crate) struct ControlRect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WindowLayout {
+    pub engine_label: ControlRect,
+    pub engine_combo: ControlRect,
+    pub lang_label: ControlRect,
+    pub lang_combo: ControlRect,
+    pub combo_drop_h: i32,
     pub ocr_label: ControlRect,
     pub ocr_edit: ControlRect,
     pub trans_label: ControlRect,
@@ -105,22 +117,40 @@ pub(crate) struct WindowLayout {
 pub(crate) fn compute_layout(client_w: i32, client_h: i32, dpi: u32) -> WindowLayout {
     let scale = |px: i32| ((px as i64 * dpi.max(96) as i64 + 48) / 96) as i32;
 
-    let cw = client_w.max(scale(300));
-    let ch = client_h.max(scale(260));
+    let cw = client_w.max(scale(320));
+    let ch = client_h.max(scale(300));
     let pad = scale(14);
+    let bar_h = scale(26);
+    let combo_drop_h = scale(220);
     let label_h = scale(20);
     let label_gap = scale(4);
     let section_gap = scale(10);
     let btn_h = scale(32);
     let btn_gap = scale(8);
-    let content_w = (cw - pad * 2).max(100);
+    let content_w = (cw - pad * 2).max(120);
 
-    let fixed_h = pad * 2 + label_h * 2 + label_gap * 2 + section_gap * 2 + btn_h;
+    // Top control bar: "翻译源:" [Combo]   "目标语言:" [Combo]
+    let bar_gap = scale(6);
+    let group_gap = scale(14);
+    let engine_label_w = scale(52);
+    let lang_label_w = scale(68);
+    let combo_avail = (content_w - engine_label_w - lang_label_w - bar_gap * 2 - group_gap).max(100);
+    let engine_combo_w = (combo_avail * 55 / 100).max(50);
+    let lang_combo_w = (combo_avail - engine_combo_w).max(50);
+
+    let y_bar = pad;
+    let y_bar_label = y_bar + scale(3);
+    let x_engine_label = pad;
+    let x_engine_combo = x_engine_label + engine_label_w + bar_gap;
+    let x_lang_label = x_engine_combo + engine_combo_w + group_gap;
+    let x_lang_combo = x_lang_label + lang_label_w + bar_gap;
+
+    let fixed_h = pad * 2 + bar_h + label_h * 2 + label_gap * 2 + section_gap * 3 + btn_h;
     let edits_total_h = (ch - fixed_h).max(scale(100));
     let ocr_edit_h = (edits_total_h * 46 / 100).max(scale(48));
     let trans_edit_h = (edits_total_h - ocr_edit_h).max(scale(48));
 
-    let y_ocr_label = pad;
+    let y_ocr_label = y_bar + bar_h + section_gap;
     let y_ocr_edit = y_ocr_label + label_h + label_gap;
     let y_trans_label = y_ocr_edit + ocr_edit_h + section_gap;
     let y_trans_edit = y_trans_label + label_h + label_gap;
@@ -154,6 +184,31 @@ pub(crate) fn compute_layout(client_w: i32, client_h: i32, dpi: u32) -> WindowLa
     }
 
     WindowLayout {
+        engine_label: ControlRect {
+            x: x_engine_label,
+            y: y_bar_label,
+            w: engine_label_w,
+            h: label_h,
+        },
+        engine_combo: ControlRect {
+            x: x_engine_combo,
+            y: y_bar,
+            w: engine_combo_w,
+            h: bar_h,
+        },
+        lang_label: ControlRect {
+            x: x_lang_label,
+            y: y_bar_label,
+            w: lang_label_w,
+            h: label_h,
+        },
+        lang_combo: ControlRect {
+            x: x_lang_combo,
+            y: y_bar,
+            w: lang_combo_w,
+            h: bar_h,
+        },
+        combo_drop_h,
         ocr_label: ControlRect {
             x: pad,
             y: y_ocr_label,
@@ -240,6 +295,10 @@ pub(crate) fn select_pin_text(ocr_text: &str, trans_text: &str, has_trans_error:
 struct ResultWindowState {
     owner_hwnd: HWND,
     config: AppConfig,
+    engine_label: HWND,
+    engine_combo: HWND,
+    lang_label: HWND,
+    lang_combo: HWND,
     ocr_label: HWND,
     ocr_edit: HWND,
     trans_label: HWND,
@@ -372,6 +431,10 @@ fn move_control(hwnd: HWND, rect: ControlRect) {
 
 #[derive(Clone, Copy)]
 struct ChildHandles {
+    engine_label: HWND,
+    engine_combo: HWND,
+    lang_label: HWND,
+    lang_combo: HWND,
     ocr_label: HWND,
     ocr_edit: HWND,
     trans_label: HWND,
@@ -389,12 +452,86 @@ fn layout_controls(hwnd: HWND, children: ChildHandles) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let layout = compute_layout(rc.right - rc.left, rc.bottom - rc.top, dpi);
 
+    move_control(children.engine_label, layout.engine_label);
+    move_control(
+        children.engine_combo,
+        ControlRect {
+            h: layout.combo_drop_h,
+            ..layout.engine_combo
+        },
+    );
+    move_control(children.lang_label, layout.lang_label);
+    move_control(
+        children.lang_combo,
+        ControlRect {
+            h: layout.combo_drop_h,
+            ..layout.lang_combo
+        },
+    );
     move_control(children.ocr_label, layout.ocr_label);
     move_control(children.ocr_edit, layout.ocr_edit);
     move_control(children.trans_label, layout.trans_label);
     move_control(children.trans_edit, layout.trans_edit);
     for (btn, rect) in children.buttons.iter().zip(layout.buttons.iter()) {
         move_control(*btn, *rect);
+    }
+}
+
+pub(crate) fn find_option_index(options: &[(&str, &str)], id: &str) -> usize {
+    let needle = id.trim();
+    options
+        .iter()
+        .position(|(opt_id, _)| opt_id.eq_ignore_ascii_case(needle))
+        .unwrap_or(0)
+}
+
+fn populate_combobox(combo: HWND, options: &[(&str, &str)], selected_id: &str) {
+    if combo.is_invalid() {
+        return;
+    }
+    for &(_, label) in options {
+        let wide = to_wide_null(label);
+        unsafe {
+            let _ = SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide.as_ptr() as isize));
+        }
+    }
+    let idx = find_option_index(options, selected_id);
+    unsafe {
+        let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
+    }
+}
+
+fn select_combobox_by_id(combo: HWND, options: &[(&str, &str)], id: &str) {
+    if combo.is_invalid() {
+        return;
+    }
+    let idx = find_option_index(options, id);
+    unsafe {
+        let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
+    }
+}
+
+fn get_selected_option_id(combo: HWND, options: &[(&'static str, &str)]) -> &'static str {
+    if combo.is_invalid() || options.is_empty() {
+        return options.first().map_or("auto", |(id, _)| *id);
+    }
+    let idx = unsafe { SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+    if idx >= 0 && (idx as usize) < options.len() {
+        options[idx as usize].0
+    } else {
+        options[0].0
+    }
+}
+
+pub(crate) fn engine_display_name(engine: &str) -> &str {
+    match engine.trim() {
+        "Google" => "Google 翻译",
+        "MyMemory" => "MyMemory 翻译",
+        "Youdao" | "有道翻译" => "有道翻译",
+        "DeepL" => "DeepL API",
+        "OpenAI-Compatible" => "OpenAI 兼容",
+        "Lingva" => "Lingva 翻译",
+        other => other,
     }
 }
 
@@ -407,7 +544,12 @@ fn target_display_name(target_lang: &str) -> &'static str {
     }
 }
 
-fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang: &str) {
+fn start_translation(
+    hwnd: HWND,
+    cell: &RefCell<ResultWindowState>,
+    engine_override: Option<&str>,
+    target_lang: &str,
+) {
     let Ok((ocr_edit, trans_label, trans_edit)) = cell
         .try_borrow()
         .map(|st| (st.ocr_edit, st.trans_label, st.trans_edit))
@@ -429,12 +571,14 @@ fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang:
         return;
     }
 
+    let resolved_target = translate::detect_target_lang(source_trimmed, target_lang);
+
     let (req_id, cfg, cancelled, pending, latest_req) = {
         let Ok(mut st) = cell.try_borrow_mut() else {
             return;
         };
         let req_id = st.latest_request_id.fetch_add(1, Ordering::AcqRel) + 1;
-        st.last_target_lang = Some(target_lang.to_string());
+        st.last_target_lang = Some(resolved_target.to_string());
         st.last_translated_source = Some(source_trimmed.to_string());
         st.last_translation_failed = false;
         (
@@ -450,15 +594,24 @@ fn start_translation(hwnd: HWND, cell: &RefCell<ResultWindowState>, target_lang:
     // synchronously dispatches WM_CTLCOLORSTATIC back into result_wnd_proc).
     set_window_text_utf8(
         trans_label,
-        &format!("翻译结果（正在翻译为{}...）", target_display_name(target_lang)),
+        &format!(
+            "翻译结果（正在翻译为{}...）",
+            target_display_name(resolved_target)
+        ),
     );
     set_window_text_utf8(trans_edit, TRANSLATING_PLACEHOLDER);
 
-    let target = target_lang.to_string();
+    let engine_opt = engine_override.map(str::to_string);
+    let target = resolved_target.to_string();
     let hwnd_raw = hwnd.0 as usize;
 
     thread::spawn(move || {
-        let result = translate::translate_text(&source_text, &cfg, Some(&target));
+        let result = translate::translate_text_with_engine(
+            &source_text,
+            &cfg,
+            engine_opt.as_deref(),
+            Some(&target),
+        );
         if !store_translation_if_latest(&pending, &latest_req, &cancelled, req_id, result) {
             return;
         }
@@ -652,6 +805,82 @@ pub fn show_ocr_result_window(
     let body_font = create_ui_font(dpi, 15, FW_NORMAL.0 as i32);
     let label_font = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
 
+    let engine_label = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("翻译源:"),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            60,
+            20,
+            hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
+    let combo_style = WINDOW_STYLE(
+        WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST,
+    );
+
+    let engine_combo = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("COMBOBOX"),
+            PCWSTR::null(),
+            combo_style,
+            0,
+            0,
+            140,
+            220,
+            hwnd,
+            HMENU(IDC_COMBO_ENGINE as *mut c_void),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
+    let lang_label = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!("目标语言:"),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            70,
+            20,
+            hwnd,
+            None,
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
+    let lang_combo = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("COMBOBOX"),
+            PCWSTR::null(),
+            combo_style,
+            0,
+            0,
+            120,
+            220,
+            hwnd,
+            HMENU(IDC_COMBO_LANG as *mut c_void),
+            hinstance,
+            None,
+        )
+        .unwrap_or_default()
+    };
+
     let ocr_label = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -765,10 +994,25 @@ pub fn show_ocr_result_window(
         subclass_child(buttons[idx], &ORIG_BUTTON_WNDPROC, Some(button_subclass_proc));
     }
 
+    apply_font(engine_label, label_font);
+    apply_font(engine_combo, body_font);
+    apply_font(lang_label, label_font);
+    apply_font(lang_combo, body_font);
     apply_font(ocr_label, label_font);
     apply_font(trans_label, label_font);
     apply_font(ocr_edit, body_font);
     apply_font(trans_edit, body_font);
+
+    populate_combobox(
+        engine_combo,
+        translate::TRANSLATE_ENGINES,
+        &config.translate_engine,
+    );
+    populate_combobox(
+        lang_combo,
+        translate::TARGET_LANGUAGES,
+        &config.translate_target_lang,
+    );
 
     subclass_child(ocr_edit, &ORIG_EDIT_WNDPROC, Some(edit_subclass_proc));
     subclass_child(trans_edit, &ORIG_EDIT_WNDPROC, Some(edit_subclass_proc));
@@ -789,6 +1033,10 @@ pub fn show_ocr_result_window(
     let state = Box::new(RefCell::new(ResultWindowState {
         owner_hwnd,
         config: config.clone(),
+        engine_label,
+        engine_combo,
+        lang_label,
+        lang_combo,
         ocr_label,
         ocr_edit,
         trans_label,
@@ -811,6 +1059,10 @@ pub fn show_ocr_result_window(
     }
 
     let children = ChildHandles {
+        engine_label,
+        engine_combo,
+        lang_label,
+        lang_combo,
         ocr_label,
         ocr_edit,
         trans_label,
@@ -820,9 +1072,13 @@ pub fn show_ocr_result_window(
     layout_controls(hwnd, children);
 
     if auto_translate && !ocr_text.trim().is_empty() {
-        let target = translate::detect_target_lang(&ocr_text, &config.translate_target_lang);
         let cell = unsafe { &*state_ptr };
-        start_translation(hwnd, cell, target);
+        start_translation(
+            hwnd,
+            cell,
+            Some(&config.translate_engine),
+            &config.translate_target_lang,
+        );
     }
 
     unsafe {
@@ -853,6 +1109,10 @@ unsafe extern "system" fn result_wnd_proc(
     match msg {
         WM_SIZE => {
             let children = cell.try_borrow().ok().map(|st| ChildHandles {
+                engine_label: st.engine_label,
+                engine_combo: st.engine_combo,
+                lang_label: st.lang_label,
+                lang_combo: st.lang_combo,
                 ocr_label: st.ocr_label,
                 ocr_edit: st.ocr_edit,
                 trans_label: st.trans_label,
@@ -912,6 +1172,52 @@ unsafe extern "system" fn result_wnd_proc(
         WM_COMMAND => {
             let ctrl_id = wparam.0 & 0xFFFF;
             let notify_code = (wparam.0 >> 16) & 0xFFFF;
+            if notify_code == CBN_SELCHANGE_CODE {
+                match ctrl_id {
+                    IDC_COMBO_ENGINE => {
+                        let combos = cell
+                            .try_borrow()
+                            .ok()
+                            .map(|st| (st.engine_combo, st.lang_combo));
+                        if let Some((engine_combo, lang_combo)) = combos {
+                            let engine_id = get_selected_option_id(
+                                engine_combo,
+                                translate::TRANSLATE_ENGINES,
+                            );
+                            let lang_id =
+                                get_selected_option_id(lang_combo, translate::TARGET_LANGUAGES);
+                            if let Ok(mut st) = cell.try_borrow_mut() {
+                                st.config.translate_engine = engine_id.to_string();
+                            }
+                            let mut disk_cfg = AppConfig::load_or_default();
+                            disk_cfg.translate_engine = engine_id.to_string();
+                            let _ = disk_cfg.save();
+                            start_translation(hwnd, cell, Some(engine_id), lang_id);
+                        }
+                        return LRESULT(0);
+                    }
+                    IDC_COMBO_LANG => {
+                        let combos = cell
+                            .try_borrow()
+                            .ok()
+                            .map(|st| (st.engine_combo, st.lang_combo));
+                        if let Some((engine_combo, lang_combo)) = combos {
+                            let engine_id = get_selected_option_id(
+                                engine_combo,
+                                translate::TRANSLATE_ENGINES,
+                            );
+                            let lang_id =
+                                get_selected_option_id(lang_combo, translate::TARGET_LANGUAGES);
+                            if let Ok(mut st) = cell.try_borrow_mut() {
+                                st.config.translate_target_lang = lang_id.to_string();
+                            }
+                            start_translation(hwnd, cell, Some(engine_id), lang_id);
+                        }
+                        return LRESULT(0);
+                    }
+                    _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
             if notify_code != BN_CLICKED_CODE {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
@@ -948,6 +1254,8 @@ unsafe extern "system" fn result_wnd_proc(
                     let info = cell.try_borrow().ok().map(|st| {
                         (
                             st.ocr_edit,
+                            st.engine_combo,
+                            st.lang_combo,
                             st.last_target_lang.clone(),
                             st.last_translated_source.clone(),
                             st.last_translation_failed,
@@ -956,6 +1264,8 @@ unsafe extern "system" fn result_wnd_proc(
                     });
                     if let Some((
                         ocr_edit,
+                        engine_combo,
+                        lang_combo,
                         last_target,
                         last_source,
                         last_failed,
@@ -963,6 +1273,8 @@ unsafe extern "system" fn result_wnd_proc(
                     )) = info
                     {
                         let text = get_window_text_utf8(ocr_edit);
+                        let engine_id =
+                            get_selected_option_id(engine_combo, translate::TRANSLATE_ENGINES);
                         let next_target = next_toggle_target(
                             last_target.as_deref(),
                             last_source.as_deref(),
@@ -970,7 +1282,12 @@ unsafe extern "system" fn result_wnd_proc(
                             &text,
                             &configured_target,
                         );
-                        start_translation(hwnd, cell, next_target);
+                        select_combobox_by_id(
+                            lang_combo,
+                            translate::TARGET_LANGUAGES,
+                            next_target,
+                        );
+                        start_translation(hwnd, cell, Some(engine_id), next_target);
                     }
                     LRESULT(0)
                 }
@@ -1024,9 +1341,9 @@ unsafe extern "system" fn result_wnd_proc(
                             Ok(tr) => (
                                 false,
                                 format!(
-                                    "翻译结果（{} · {}）",
-                                    target_display_name(&tr.target_lang),
-                                    tr.engine
+                                    "翻译结果 — {}（{}）",
+                                    engine_display_name(&tr.engine),
+                                    target_display_name(&tr.target_lang)
                                 ),
                                 to_crlf(&tr.translated_text),
                             ),
@@ -1127,8 +1444,16 @@ mod tests {
 
     #[test]
     fn compute_layout_produces_non_overlapping_controls() {
-        for &(w, h, dpi) in &[(560, 480, 96), (460, 360, 96), (900, 720, 144)] {
+        for &(w, h, dpi) in &[(560, 510, 96), (460, 390, 96), (900, 720, 144)] {
             let layout = compute_layout(w, h, dpi);
+            assert!(layout.engine_label.w > 0 && layout.engine_combo.w > 0);
+            assert!(layout.lang_label.w > 0 && layout.lang_combo.w > 0);
+            assert!(layout.combo_drop_h > layout.engine_combo.h);
+            assert!(layout.engine_label.x + layout.engine_label.w <= layout.engine_combo.x);
+            assert!(layout.engine_combo.x + layout.engine_combo.w <= layout.lang_label.x);
+            assert!(layout.lang_label.x + layout.lang_label.w <= layout.lang_combo.x);
+            assert!(layout.lang_combo.x + layout.lang_combo.w <= w);
+            assert!(layout.engine_combo.y + layout.engine_combo.h <= layout.ocr_label.y);
             assert!(layout.ocr_edit.w > 0 && layout.ocr_edit.h > 0);
             assert!(layout.trans_edit.w > 0 && layout.trans_edit.h > 0);
             assert!(layout.ocr_label.y + layout.ocr_label.h <= layout.ocr_edit.y);
@@ -1142,6 +1467,20 @@ mod tests {
             assert!(last_btn.x + last_btn.w <= w);
             assert!(last_btn.y + last_btn.h <= h);
         }
+    }
+
+    #[test]
+    fn find_option_index_and_engine_display_name() {
+        assert_eq!(find_option_index(translate::TRANSLATE_ENGINES, "auto"), 0);
+        assert_eq!(find_option_index(translate::TRANSLATE_ENGINES, "YOUDAO"), 2);
+        assert_eq!(find_option_index(translate::TRANSLATE_ENGINES, "unknown"), 0);
+        assert_eq!(find_option_index(translate::TARGET_LANGUAGES, "ja"), 3);
+
+        assert_eq!(engine_display_name("Google"), "Google 翻译");
+        assert_eq!(engine_display_name("有道翻译"), "有道翻译");
+        assert_eq!(engine_display_name("MyMemory"), "MyMemory 翻译");
+        assert_eq!(engine_display_name("DeepL"), "DeepL API");
+        assert_eq!(engine_display_name("OpenAI-Compatible"), "OpenAI 兼容");
     }
 
     #[test]
