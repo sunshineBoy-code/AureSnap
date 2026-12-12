@@ -18,7 +18,7 @@ const STICKY_ROW_MAD: f64 = 3.0;
 const FINE_MATCH_MAX_MAD: f64 = 14.0;
 
 /// Minimum vertical scroll delta (`dy`) searched during overlap matching.
-const MIN_SEARCH_DY: u32 = 8;
+const MIN_SEARCH_DY: u32 = 1;
 /// Minimum average vertical luminance gradient considered non-flat texture.
 const FLAT_GRADIENT_THRESHOLD: f64 = 1.0;
 /// Penalty applied in coarse ranking to completely flat overlap regions so blank margins
@@ -43,6 +43,8 @@ pub struct ScrollStitcher {
     total_height: u32,
     canvas_bgra: Vec<u8>,
     prev_frame: Option<CapturedImage>,
+    // Only the replaced footer and previous viewport are needed to undo one append.
+    undo: Option<(CapturedImage, Vec<u8>, u32)>,
     frame_count: usize,
 }
 
@@ -66,6 +68,7 @@ impl ScrollStitcher {
             total_height: 0,
             canvas_bgra: Vec::new(),
             prev_frame: None,
+            undo: None,
             frame_count: 0,
         }
     }
@@ -121,12 +124,13 @@ impl ScrollStitcher {
 
             let added_dy = dy.min(remaining);
             let new_content_start = content_end.saturating_sub(dy);
-            self.append_with_footer(
-                &frame,
-                new_content_start,
-                added_dy,
-                sticky_bottom,
-            );
+            let footer_bytes = sticky_bottom.min(self.total_height) as usize * frame.stride();
+            let footer = self.canvas_bgra[self.canvas_bgra.len() - footer_bytes..].to_vec();
+            self.undo = self
+                .prev_frame
+                .take()
+                .map(|old| (old, footer, self.total_height));
+            self.append_with_footer(&frame, new_content_start, added_dy, sticky_bottom);
             self.prev_frame = Some(frame);
             self.frame_count += 1;
             return StitchOutcome::Appended {
@@ -139,6 +143,27 @@ impl ScrollStitcher {
         StitchOutcome::NoOverlap {
             total_height: self.total_height,
         }
+    }
+
+    pub(super) fn pixels(&self) -> &[u8] {
+        &self.canvas_bgra
+    }
+
+    pub(super) fn can_undo(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    pub(super) fn undo_last(&mut self) -> bool {
+        let Some((previous, footer, height)) = self.undo.take() else {
+            return false;
+        };
+        self.canvas_bgra
+            .truncate(previous.stride() * height as usize - footer.len());
+        self.canvas_bgra.extend(footer);
+        self.prev_frame = Some(previous);
+        self.total_height = height;
+        self.frame_count -= 1;
+        true
     }
 
     pub fn at_height_limit(&self) -> bool {
@@ -372,7 +397,7 @@ struct CoarseCandidate {
 
 /// Coarse-to-fine vertical shift estimator.
 ///
-/// Searches `dy` in `8 ..= (content_h * 90 / 100)` where `prev[sticky_top + dy .. content_end]`
+/// Searches `dy` in `1 ..= (content_h * 90 / 100)` where `prev[sticky_top + dy .. content_end]`
 /// aligns with `curr[sticky_top .. content_end - dy]`, ranks the top 3 coarse candidates, and
 /// verifies them with 64-column full RGB pixel comparisons.
 fn find_best_shift(
@@ -703,6 +728,9 @@ mod tests {
             }
         );
 
+        assert!(stitcher.undo_last());
+        assert_eq!(stitcher.dimensions(), (width,viewport_h+125));
+        assert!(matches!(stitcher.push_frame(build_frame(165)),StitchOutcome::Appended{dy:40,..}));
         let expected_total_h = header_h + content_view_h + 165 + footer_h;
         let stitched = stitcher.into_image().expect("stitched sticky image");
         assert_eq!(stitched.height, expected_total_h);
@@ -779,6 +807,27 @@ mod tests {
         let img = stitcher.into_image().expect("capped image");
         assert_eq!(img.height, 250);
         assert_eq!(img.bgra.len(), (width as usize) * 250 * 4);
+    }
+
+    #[test]
+    fn small_manual_steps_survive_idle_missed_overlap_and_undo() {
+        let doc = make_textured_doc(96, 300, 44);
+        let frame = |y| slice_frame(&doc, 96, y, 48, 0, 0);
+        let mut s = ScrollStitcher::default();
+        s.push_frame(frame(0));
+        for _ in 0..6 {
+            assert_eq!(s.push_frame(frame(0)), StitchOutcome::Unchanged);
+        }
+        assert!(matches!(s.push_frame(frame(3)), StitchOutcome::Appended { dy: 3, .. }));
+        assert!(matches!(s.push_frame(frame(150)), StitchOutcome::NoOverlap { .. }));
+        let saved = s.pixels().to_vec();
+        assert!(matches!(s.push_frame(frame(20)), StitchOutcome::Appended { dy: 17, .. }));
+        assert!(s.undo_last());
+        assert_eq!(s.pixels(), saved);
+        assert_eq!(s.dimensions(), (96, 51));
+        assert!(!s.undo_last());
+        assert!(matches!(s.push_frame(frame(12)), StitchOutcome::Appended { dy: 9, .. }));
+        assert_eq!(s.pixels(), slice_frame(&doc,96,0,60,0,0).bgra);
     }
 
     #[test]
