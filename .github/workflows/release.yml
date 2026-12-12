@@ -15,8 +15,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -25,7 +23,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Generate SHA-256 checksum & Chinese release notes
         shell: pwsh
@@ -38,13 +36,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $PWD $shaPath), $content, (New-Object System.Text.UTF8Encoding $false))
           Get-Content $shaPath
 
-          $tag = $env:GITHUB_REF_NAME
-          $tagNotes = (git tag -l --format="%(contents)" $tag | Out-String).Trim()
-          if ([string]::IsNullOrWhiteSpace($tagNotes)) {
-            $tagNotes = "### 更新内容`n`n- 稳定性优化与体验改进"
-          } elseif ($tagNotes -notmatch '(?m)^#{1,6}\s*(更新内容|更新说明)') {
-            $tagNotes = "### 更新内容`n`n$tagNotes"
-          }
+          $tagNotes = & ./scripts/release-notes.ps1 -Tag $env:GITHUB_REF_NAME
 
           $lines = @(
             $tagNotes,

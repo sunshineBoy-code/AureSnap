@@ -24,6 +24,10 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Validate Chinese release notes
+        shell: pwsh
+        run: ./scripts/release-notes.ps1
+
       - name: Run unit tests
         run: cargo test
 
