@@ -183,8 +183,123 @@ fn truncate_release_notes(notes: &str, max_chars: usize) -> String {
     }
 }
 
+fn is_markdown_hr(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 3 {
+        return false;
+    }
+    let first = compact.chars().next().unwrap_or_default();
+    matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
+}
+
+fn format_release_notes_for_dialog(raw: &str, max_chars: usize) -> String {
+    let mut cleaned_lines: Vec<String> = Vec::new();
+    let mut in_code_fence = false;
+    let mut prev_blank = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+
+        if is_markdown_hr(trimmed) {
+            break;
+        }
+
+        if trimmed.starts_with('#') {
+            let heading = trimmed.trim_start_matches('#').trim();
+            if heading.starts_with("下载") {
+                break;
+            }
+            let heading_key = heading.trim_end_matches(['：', ':']).trim();
+            if heading_key.is_empty() || heading_key == "更新内容" || heading_key == "更新说明" {
+                continue;
+            }
+            let stripped = heading
+                .replace("**", "")
+                .replace("__", "")
+                .replace('`', "");
+            if !stripped.is_empty() {
+                cleaned_lines.push(stripped);
+                prev_blank = false;
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            if !cleaned_lines.is_empty() && !prev_blank {
+                cleaned_lines.push(String::new());
+                prev_blank = true;
+            }
+            continue;
+        }
+
+        let line_body = if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("+ "))
+        {
+            format!("• {}", rest.trim())
+        } else {
+            trimmed.to_string()
+        };
+
+        let stripped = line_body
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        if !stripped.is_empty() {
+            cleaned_lines.push(stripped);
+            prev_blank = false;
+        }
+    }
+
+    while cleaned_lines.last().is_some_and(|l| l.is_empty()) {
+        cleaned_lines.pop();
+    }
+
+    if cleaned_lines.is_empty() {
+        return String::new();
+    }
+
+    let mut result = String::new();
+    let mut used_chars = 0usize;
+    let mut truncated = false;
+
+    for line in cleaned_lines {
+        let line_chars = line.chars().count();
+        let sep_chars = if result.is_empty() { 0 } else { 1 };
+        if used_chars + sep_chars + line_chars > max_chars {
+            if result.is_empty() {
+                return truncate_release_notes(&line, max_chars);
+            }
+            truncated = true;
+            break;
+        }
+        if !result.is_empty() {
+            result.push('\n');
+            used_chars += 1;
+        }
+        result.push_str(&line);
+        used_chars += line_chars;
+    }
+
+    let result = result.trim_end().to_string();
+    if truncated {
+        format!("{result}\n...")
+    } else {
+        result
+    }
+}
+
 fn format_update_available_prompt(info: &UpdateInfo, current_version: &str) -> String {
-    let notes = truncate_release_notes(&info.notes, RELEASE_NOTES_MAX_CHARS);
+    let notes = format_release_notes_for_dialog(&info.notes, RELEASE_NOTES_MAX_CHARS);
     if notes.is_empty() {
         format!(
             "发现新版本 v{}（当前 v{}）。\n\n是否立即下载并自动更新重启？",
@@ -192,7 +307,7 @@ fn format_update_available_prompt(info: &UpdateInfo, current_version: &str) -> S
         )
     } else {
         format!(
-            "发现新版本 v{}（当前 v{}）。\n\n更新说明：\n{}\n\n是否立即下载并自动更新重启？",
+            "发现新版本 v{}（当前 v{}）。\n\n更新内容：\n{}\n\n是否立即下载并自动更新重启？",
             info.version, current_version, notes
         )
     }
@@ -948,11 +1063,61 @@ mod tests {
     }
 
     #[test]
+    fn format_release_notes_for_dialog_strips_markdown_and_download_section() {
+        let raw = r#"### 更新内容
+
+- **逐屏 HDR 校正**：读取 `SDRWhiteLevel` 动态适配亮度
+- *滚动长截图*：接入 __DXGI__ 采集通道
+
+```powershell
+Write-Host "should be ignored"
+```
+
+
+- 同步优化自动更新提示体验
+
+---
+
+## 下载与完整性校验
+
+- **Windows 64 位单文件免安装版**：`HGPrism.exe`
+- **SHA-256 校验值**：`474466d01ccb586feade450b022e68e9175b99d36c53b41979d8354f7257dfb9`
+
+```powershell
+(Get-FileHash .\HGPrism.exe -Algorithm SHA256).Hash.ToLower()
+```
+"#;
+        let formatted = format_release_notes_for_dialog(raw, 400);
+        assert_eq!(
+            formatted,
+            "• 逐屏 HDR 校正：读取 SDRWhiteLevel 动态适配亮度\n\
+• *滚动长截图*：接入 DXGI 采集通道\n\n\
+• 同步优化自动更新提示体验"
+        );
+        assert!(!formatted.contains('#'));
+        assert!(!formatted.contains("**"));
+        assert!(!formatted.contains("__"));
+        assert!(!formatted.contains('`'));
+        assert!(!formatted.contains("---"));
+        assert!(!formatted.contains("下载与完整性校验"));
+        assert!(!formatted.contains("Get-FileHash"));
+        assert!(!formatted.contains("should be ignored"));
+    }
+
+    #[test]
+    fn format_release_notes_for_dialog_truncates_at_line_boundary() {
+        let raw = "### 更新说明\n- 第一条更新内容\n- 第二条更新内容\n- 第三条更新内容\n";
+        let formatted = format_release_notes_for_dialog(raw, 18);
+        assert_eq!(formatted, "• 第一条更新内容\n...");
+    }
+
+    #[test]
     fn format_update_available_prompt_includes_versions_and_notes() {
         let info = UpdateInfo {
             version: "1.1.0".to_string(),
-            notes: "修复若干问题".to_string(),
-            download_url: "https://example.com/jietu.exe".to_string(),
+            notes: "### 更新内容\n\n- **修复**若干 `HDR` 问题\n\n---\n\n## 下载与完整性校验\n`hash`"
+                .to_string(),
+            download_url: "https://example.com/HGPrism.exe".to_string(),
             sha256_url: None,
             sha256_hex: None,
             html_url: "https://example.com/releases/v1.1.0".to_string(),
@@ -960,7 +1125,10 @@ mod tests {
         let prompt = format_update_available_prompt(&info, "1.0.0");
         assert!(prompt.contains("v1.1.0"));
         assert!(prompt.contains("v1.0.0"));
-        assert!(prompt.contains("修复若干问题"));
+        assert!(prompt.contains("更新内容：\n• 修复若干 HDR 问题"));
+        assert!(!prompt.contains("**"));
+        assert!(!prompt.contains('`'));
+        assert!(!prompt.contains("下载与完整性校验"));
         assert!(prompt.contains("是否立即下载并自动更新重启？"));
     }
 
