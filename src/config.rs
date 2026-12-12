@@ -94,18 +94,14 @@ pub fn config_path() -> PathBuf {
 }
 
 impl AppConfig {
-    /// Loads configuration from `config_path()`, returning `AppConfig::default()` if the file
-    /// does not exist or cannot be parsed.
-    pub fn load_or_default() -> Self {
+    pub fn load() -> Result<Self, String> {
         Self::load_from_path(&config_path())
     }
 
-    /// Loads configuration from an explicit path, returning `AppConfig::default()` on error.
-    pub fn load_from_path(path: &Path) -> Self {
-        match fs::read_to_string(path) {
-            Ok(content) => toml::from_str(&content).unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        let content = fs::read_to_string(path)
+            .map_err(|e| format!("读取配置失败：{e}"))?;
+        toml::from_str(&content).map_err(|e| format!("配置格式错误：{e}"))
     }
 
     /// Saves configuration to `config_path()`, creating parent directories if needed.
@@ -389,12 +385,16 @@ mod tests {
         let path = dir.join("config.toml");
         cfg.save_to_path(&path).expect("save config");
 
-        let loaded = AppConfig::load_from_path(&path);
+        let loaded = AppConfig::load_from_path(&path).unwrap();
         assert_eq!(loaded, cfg);
+        fs::write(&path, "invalid = [").unwrap();
+        assert!(AppConfig::load_from_path(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid = [");
+        assert!(AppConfig::load_from_path(&dir).is_err());
 
         // Partial legacy TOML should keep defaults for omitted fields including v1.0.0 updater settings
         fs::write(&path, "capture_hotkey = \"F4\"\npin_hotkey = \"F5\"\n").expect("write partial");
-        let partial = AppConfig::load_from_path(&path);
+        let partial = AppConfig::load_from_path(&path).unwrap();
         assert_eq!(partial.capture_hotkey, "F4");
         assert_eq!(partial.scroll_hotkey, "F2");
         assert_eq!(partial.pin_hotkey, "F5");

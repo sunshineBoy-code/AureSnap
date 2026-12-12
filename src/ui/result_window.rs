@@ -1189,9 +1189,18 @@ unsafe extern "system" fn result_wnd_proc(
                             if let Ok(mut st) = cell.try_borrow_mut() {
                                 st.config.translate_engine = engine_id.to_string();
                             }
-                            let mut disk_cfg = AppConfig::load_or_default();
-                            disk_cfg.translate_engine = engine_id.to_string();
-                            let _ = disk_cfg.save();
+                            if let Err(err) = AppConfig::load().and_then(|mut cfg| {
+                                cfg.translate_engine = engine_id.to_string();
+                                cfg.save()
+                            }) {
+                                if let Ok(st) = cell.try_borrow() {
+                                    crate::platform::tray::show_balloon_tip(
+                                        st.owner_hwnd,
+                                        "翻译引擎设置未保存",
+                                        &err,
+                                    );
+                                }
+                            }
                             start_translation(hwnd, cell, Some(engine_id), lang_id);
                         }
                         return LRESULT(0);
@@ -1226,9 +1235,13 @@ unsafe extern "system" fn result_wnd_proc(
                     let handles = cell.try_borrow().ok().map(|st| (st.ocr_edit, st.ocr_label));
                     if let Some((ocr_edit, ocr_label)) = handles {
                         let text = get_window_text_utf8(ocr_edit);
-                        if !text.trim().is_empty() && clipboard::copy_text_to_clipboard(&text).is_ok()
-                        {
-                            set_window_text_utf8(ocr_label, "识别原文 (OCR)  ✓ 已复制");
+                        if !text.trim().is_empty() {
+                            let status = if clipboard::copy_text_to_clipboard(&text).is_ok() {
+                                "识别原文 (OCR)  ✓ 已复制"
+                            } else {
+                                "识别原文 (OCR)  复制失败，请重试"
+                            };
+                            set_window_text_utf8(ocr_label, status);
                         }
                     }
                     LRESULT(0)
@@ -1241,11 +1254,13 @@ unsafe extern "system" fn result_wnd_proc(
                     if let Some((trans_edit, trans_label)) = handles {
                         let text = get_window_text_utf8(trans_edit);
                         let trimmed = text.trim();
-                        if !trimmed.is_empty()
-                            && trimmed != TRANSLATING_PLACEHOLDER
-                            && clipboard::copy_text_to_clipboard(trimmed).is_ok()
-                        {
-                            set_window_text_utf8(trans_label, "翻译结果  ✓ 已复制");
+                        if !trimmed.is_empty() && trimmed != TRANSLATING_PLACEHOLDER {
+                            let status = if clipboard::copy_text_to_clipboard(trimmed).is_ok() {
+                                "翻译结果  ✓ 已复制"
+                            } else {
+                                "翻译结果  复制失败，请重试"
+                            };
+                            set_window_text_utf8(trans_label, status);
                         }
                     }
                     LRESULT(0)
