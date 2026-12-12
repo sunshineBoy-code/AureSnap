@@ -780,18 +780,13 @@ pub fn unregister_app_hotkeys(hwnd: HWND) {
     }
 }
 
-fn default_save_filename(default_format: &str) -> String {
+fn default_save_stem() -> String {
     let mut st = SYSTEMTIME::default();
     unsafe {
         GetLocalTime(&mut st);
     }
-    let ext = if is_jpeg_ext(default_format) {
-        "jpg"
-    } else {
-        "png"
-    };
     format!(
-        "HGPrism_{:04}{:02}{:02}_{:02}{:02}{:02}.{ext}",
+        "HGPrism_{:04}{:02}{:02}_{:02}{:02}{:02}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
 }
@@ -804,7 +799,8 @@ fn is_jpeg_ext(ext: &str) -> bool {
 /// Returns the selected `PathBuf`, or `None` if the user cancelled.
 pub fn show_save_image_dialog(owner: HWND, default_format: &str) -> Option<PathBuf> {
     let prefer_jpeg = is_jpeg_ext(default_format);
-    let default_name = default_save_filename(default_format);
+    // Let the native dialog add the current filter's extension before overwrite checks.
+    let default_name = default_save_stem();
 
     let mut file_buf = vec![0u16; 1024];
     let name_utf16: Vec<u16> = default_name.encode_utf16().collect();
@@ -845,23 +841,19 @@ pub fn show_save_image_dialog(owner: HWND, default_format: &str) -> Option<PathB
     Some(PathBuf::from(path_str))
 }
 
-/// Saves `img` to `path`, encoding as JPEG when the file extension is `.jpg` or `.jpeg`
-/// and PNG otherwise.
+/// Reject unsupported extensions before writing any bytes.
 pub fn save_image_to_file(
     img: &CapturedImage,
     path: &Path,
     jpeg_quality: u8,
 ) -> Result<(), String> {
-    let use_jpeg = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(is_jpeg_ext)
-        .unwrap_or(false);
-
-    let bytes = if use_jpeg {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let bytes = if is_jpeg_ext(ext) {
         img.encode_jpeg(jpeg_quality)?
-    } else {
+    } else if ext.eq_ignore_ascii_case("png") {
         img.encode_png()?
+    } else {
+        return Err("仅支持 PNG、JPG、JPEG 格式，请检查文件扩展名".into());
     };
 
     fs::write(path, bytes).map_err(|e| format!("failed to write image to {}: {e}", path.display()))
@@ -1042,7 +1034,7 @@ mod tests {
         let t2 = u32::from_le_bytes(rsrc[32..36].try_into().unwrap());
         assert_eq!([t0, t1, t2], [3, 14, 16]);
 
-        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.4.0 ProductName "HG Prism" in `.rsrc`.
+        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and v1.0.5.0 ProductName "HG Prism" in `.rsrc`.
         let magic = 0xFEEF_04BDu32.to_le_bytes();
         assert!(
             rsrc.windows(4).any(|w| w == magic),
@@ -1056,13 +1048,13 @@ mod tests {
             rsrc.windows(product_utf16.len()).any(|w| w == product_utf16),
             "ProductName 'HG Prism' not found in .rsrc"
         );
-        let ver_utf16: Vec<u8> = "1.0.4.0"
+        let ver_utf16: Vec<u8> = "1.0.5.0"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(
             rsrc.windows(ver_utf16.len()).any(|w| w == ver_utf16),
-            "Version '1.0.4.0' not found in .rsrc"
+            "Version '1.0.5.0' not found in .rsrc"
         );
     }
 
@@ -1073,18 +1065,14 @@ mod tests {
             check_update_menu_label(),
             format!("检查更新 (v{})", env!("CARGO_PKG_VERSION"))
         );
-        assert_eq!(check_update_menu_label(), "检查更新 (v1.0.4)");
+        assert_eq!(check_update_menu_label(), "检查更新 (v1.0.5)");
     }
 
     #[test]
     fn default_filename_format_matches_pattern() {
-        let png_name = default_save_filename("png");
-        assert!(png_name.starts_with("HGPrism_"));
-        assert!(png_name.ends_with(".png"));
-
-        let jpg_name = default_save_filename("JPEG");
-        assert!(jpg_name.starts_with("HGPrism_"));
-        assert!(jpg_name.ends_with(".jpg"));
+        let stem = default_save_stem();
+        assert!(stem.starts_with("HGPrism_"));
+        assert!(Path::new(&stem).extension().is_none());
     }
 
     #[test]
@@ -1100,6 +1088,13 @@ mod tests {
 
         let dir = std::env::temp_dir().join("jietu_tray_save_test");
         let _ = fs::create_dir_all(&dir);
+
+        let unsupported = dir.join("out.bmp");
+        fs::write(&unsupported, b"original").unwrap();
+        assert!(save_image_to_file(&img, &unsupported, 90).is_err());
+        assert_eq!(fs::read(unsupported).unwrap(), b"original");
+        assert!(save_image_to_file(&img, &dir.join("out"), 90).is_err());
+        assert!(save_image_to_file(&img, &dir.join("missing/out.png"), 90).is_err());
 
         let png_path = dir.join("out.png");
         save_image_to_file(&img, &png_path, 90).expect("save png");

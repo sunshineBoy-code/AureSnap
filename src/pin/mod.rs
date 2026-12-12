@@ -925,25 +925,35 @@ fn apply_click_through(hwnd: HWND, cell: &RefCell<PinWindowState>, enabled: bool
     }
 }
 
-fn pin_copy_to_clipboard(cell: &RefCell<PinWindowState>) {
-    let img = match cell.try_borrow() {
-        Ok(state) => state.transformed_image(),
-        Err(_) => return,
+fn pin_copy_to_clipboard(cell: &RefCell<PinWindowState>, text: Option<&str>) {
+    let (result, success) = if let Some(text) = text {
+        (clipboard::copy_text_to_clipboard(text), "已复制选中文字")
+    } else {
+        let img = match cell.try_borrow() {
+            Ok(state) => state.transformed_image(),
+            Err(_) => return,
+        };
+        (clipboard::copy_image_to_clipboard(&img), "已复制")
     };
-    let _ = clipboard::copy_image_to_clipboard(&img);
+    if let Ok(mut state) = cell.try_borrow_mut() {
+        state.show_hud(if result.is_ok() { success } else { "复制失败，请重试" });
+    }
 }
 
 fn pin_save_as(hwnd: HWND, cell: &RefCell<PinWindowState>) {
-    let (img, default_format, jpeg_quality) = match cell.try_borrow() {
+    let (img, owner, default_format, jpeg_quality) = match cell.try_borrow() {
         Ok(state) => (
             state.transformed_image(),
+            state.owner_hwnd,
             state.default_save_format.clone(),
             state.jpeg_quality,
         ),
         Err(_) => return,
     };
     if let Some(path) = tray::show_save_image_dialog(hwnd, &default_format) {
-        let _ = tray::save_image_to_file(&img, &path, jpeg_quality);
+        if let Err(err) = tray::save_image_to_file(&img, &path, jpeg_quality) {
+            tray::show_balloon_tip(owner, "贴图保存失败", &err);
+        }
     }
 }
 
@@ -1124,10 +1134,7 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
     match cmd {
         IDM_PIN_COPY_SELECTED_TEXT => {
             if !selected_text.is_empty() {
-                let _ = clipboard::copy_text_to_clipboard(&selected_text);
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    state.show_hud("已复制选中文字");
-                }
+                pin_copy_to_clipboard(cell, Some(&selected_text));
             }
         }
         IDM_PIN_TRANSLATE_SELECTED_TEXT => {
@@ -1151,10 +1158,7 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
             }
         }
         IDM_PIN_COPY => {
-            pin_copy_to_clipboard(cell);
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.show_hud("已复制");
-            }
+            pin_copy_to_clipboard(cell, None);
         }
         IDM_PIN_SAVE => pin_save_as(hwnd, cell),
         IDM_PIN_OCR => pin_run_ocr(hwnd, cell, false),
@@ -1628,15 +1632,9 @@ unsafe extern "system" fn pin_wnd_proc(
                         && vk == 0x43);
                 if is_copy {
                     if !selected_text.is_empty() {
-                        let _ = clipboard::copy_text_to_clipboard(&selected_text);
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            state.show_hud("已复制选中文字");
-                        }
+                        pin_copy_to_clipboard(cell, Some(&selected_text));
                     } else {
-                        pin_copy_to_clipboard(cell);
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            state.show_hud("已复制");
-                        }
+                        pin_copy_to_clipboard(cell, None);
                     }
                     return LRESULT(0);
                 }

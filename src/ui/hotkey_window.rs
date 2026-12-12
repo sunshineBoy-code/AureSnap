@@ -399,7 +399,6 @@ struct ChildHandles {
 
 struct HotkeyWindowState {
     owner_hwnd: HWND,
-    base_config: AppConfig,
     children: ChildHandles,
     focused_input: HWND,
     body_font: HFONT,
@@ -963,7 +962,6 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
     // Attach heap state only after CreateWindowExW has succeeded so WM_NCDESTROY is sole owner.
     let state = Box::new(RefCell::new(HotkeyWindowState {
         owner_hwnd,
-        base_config: current_config,
         children,
         focused_input: HWND::default(),
         body_font,
@@ -1094,12 +1092,14 @@ unsafe extern "system" fn hotkey_wnd_proc(
                     let snapshot = cell
                         .try_borrow()
                         .ok()
-                        .map(|st| (st.owner_hwnd, st.base_config.clone(), st.children.inputs));
+                        .map(|st| (st.owner_hwnd, st.children.inputs));
                     // Borrow dropped before reading/MessageBoxW/PostMessageW/DestroyWindow.
-                    if let Some((owner, base_cfg, inputs)) = snapshot {
+                    if let Some((owner, inputs)) = snapshot {
                         let form_values: [String; HOTKEY_ROW_COUNT] =
                             std::array::from_fn(|i| get_window_text_utf8(inputs[i]));
-                        match apply_and_validate_form(&base_cfg, &form_values) {
+                        match AppConfig::load()
+                            .and_then(|cfg| apply_and_validate_form(&cfg, &form_values))
+                        {
                             Ok(updated) => {
                                 if let Err(err) = updated.save() {
                                     show_warning_box(

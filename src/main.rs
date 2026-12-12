@@ -572,12 +572,16 @@ fn dispatch_scroll_action(
     match result {
         Ok(ScrollCaptureAction::Cancelled) => {}
         Ok(ScrollCaptureAction::CopyToClipboard(img)) => {
-            let _ = clipboard::copy_image_to_clipboard(&img);
+            if let Err(err) = clipboard::copy_image_to_clipboard(&img) {
+                tray::show_balloon_tip(hwnd, "图片复制失败", &err);
+            }
         }
         Ok(ScrollCaptureAction::SaveToFile(img)) => {
             // Keep RefCell unborrowed across the modal Save As dialog.
             if let Some(path) = tray::show_save_image_dialog(hwnd, &cfg.default_save_format) {
-                let _ = tray::save_image_to_file(&img, &path, cfg.jpeg_quality);
+                if let Err(err) = tray::save_image_to_file(&img, &path, cfg.jpeg_quality) {
+                tray::show_balloon_tip(hwnd, "截图保存失败", &err);
+            }
             }
         }
         Ok(ScrollCaptureAction::PinToScreen {
@@ -667,12 +671,16 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
     match action {
         OverlayAction::Cancelled => {}
         OverlayAction::CopyToClipboard(img) => {
-            let _ = clipboard::copy_image_to_clipboard(&img);
+            if let Err(err) = clipboard::copy_image_to_clipboard(&img) {
+                tray::show_balloon_tip(hwnd, "图片复制失败", &err);
+            }
         }
         OverlayAction::SaveToFile(img) => {
             // Keep RefCell unborrowed across the modal Save As dialog.
             if let Some(path) = tray::show_save_image_dialog(hwnd, &cfg.default_save_format) {
-                let _ = tray::save_image_to_file(&img, &path, cfg.jpeg_quality);
+                if let Err(err) = tray::save_image_to_file(&img, &path, cfg.jpeg_quality) {
+                tray::show_balloon_tip(hwnd, "截图保存失败", &err);
+            }
             }
         }
         OverlayAction::PinToScreen {
@@ -688,7 +696,9 @@ fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
             }
         }
         OverlayAction::CopyColor(color_text) => {
-            let _ = clipboard::copy_text_to_clipboard(&color_text);
+            if let Err(err) = clipboard::copy_text_to_clipboard(&color_text) {
+                tray::show_balloon_tip(hwnd, "取色复制失败", &err);
+            }
         }
         OverlayAction::Ocr {
             image,
@@ -727,22 +737,15 @@ fn trigger_pin_ocr_text(cell: &RefCell<ControllerState>) {
     }
 }
 
-fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig, success_msg: Option<&str>) {
-    match tray::register_app_hotkeys(hwnd, cfg) {
-        Ok(()) => {
-            if let Some(msg) = success_msg {
-                tray::show_balloon_tip(hwnd, "HG Prism", msg);
-            }
-        }
-        Err(err_msg) => {
-            tray::show_balloon_tip(
-                hwnd,
-                "HG Prism 热键冲突",
-                &format!(
-                    "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开快捷键设置或配置文件修改。"
-                ),
-            );
-        }
+fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig) {
+    if let Err(err_msg) = tray::register_app_hotkeys(hwnd, cfg) {
+        tray::show_balloon_tip(
+            hwnd,
+            "HG Prism 热键冲突",
+            &format!(
+                "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开快捷键设置或配置文件修改。"
+            ),
+        );
     }
 }
 
@@ -791,19 +794,45 @@ fn toggle_autostart(hwnd: HWND) {
 }
 
 fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>, success_msg: &str) {
+    use ui::hotkey_window::{apply_and_validate_form, extract_form_values};
+
+    let new_cfg = match AppConfig::load().and_then(|cfg| {
+        apply_and_validate_form(&cfg, &extract_form_values(&cfg))
+    }) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tray::show_balloon_tip(hwnd, "配置未生效", &err);
+            return;
+        }
+    };
+    let Ok(mut state) = cell.try_borrow_mut() else {
+        tray::show_balloon_tip(hwnd, "配置未生效", "程序正忙，请稍后重试");
+        return;
+    };
     tray::unregister_app_hotkeys(hwnd);
-    let new_cfg = AppConfig::load_or_default();
-    if let Ok(mut state) = cell.try_borrow_mut() {
-        state.config = new_cfg.clone();
+    if let Err(err) = tray::register_app_hotkeys(hwnd, &new_cfg) {
+        tray::unregister_app_hotkeys(hwnd);
+        let message = match tray::register_app_hotkeys(hwnd, &state.config) {
+            Ok(()) => format!("已恢复原快捷键，请修改配置后重试。{err}"),
+            Err(old_err) => format!("原快捷键未完全恢复：{old_err}。新配置错误：{err}"),
+        };
+        drop(state);
+        tray::show_balloon_tip(hwnd, "配置未生效", &message);
+        return;
     }
-    register_hotkeys_with_feedback(hwnd, &new_cfg, Some(success_msg));
+    state.config = new_cfg;
+    drop(state);
+    tray::show_balloon_tip(hwnd, "HG Prism", success_msg);
 }
 
 fn open_config_file(hwnd: HWND, cell: &RefCell<ControllerState>) {
     let path = config::config_path();
-    if !path.exists() {
+    if matches!(path.try_exists(), Ok(false)) {
         if let Ok(state) = cell.try_borrow() {
-            let _ = state.config.save();
+            if let Err(err) = state.config.save() {
+                tray::show_balloon_tip(hwnd, "配置创建失败", &err);
+                return;
+            }
         }
     }
     let wide_path: Vec<u16> = path
@@ -981,10 +1010,16 @@ fn main() {
         return;
     };
 
-    let cfg = AppConfig::load_or_default();
-    if !config::config_path().exists() {
-        let _ = cfg.save();
-    }
+    let (cfg, config_error) = if matches!(config::config_path().try_exists(), Ok(false)) {
+        let cfg = AppConfig::default();
+        let error = cfg.save().err();
+        (cfg, error)
+    } else {
+        match AppConfig::load() {
+            Ok(cfg) => (cfg, None),
+            Err(err) => (AppConfig::default(), Some(err)),
+        }
+    };
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let wc = WNDCLASSEXW {
@@ -1047,7 +1082,10 @@ fn main() {
             }
         }
     }
-    register_hotkeys_with_feedback(hwnd, &cfg, None);
+    if let Some(err) = config_error {
+        tray::show_balloon_tip(hwnd, "暂时使用默认配置", &err);
+    }
+    register_hotkeys_with_feedback(hwnd, &cfg);
 
     if cfg.auto_check_updates && has_update_source(&cfg) {
         spawn_silent_startup_update_check(hwnd, cfg.clone(), shutting_down);
