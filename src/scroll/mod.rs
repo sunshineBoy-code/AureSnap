@@ -1,5 +1,9 @@
 //! Interactive scrolling long screenshot controller and fast GDI region capture.
 
+#[cfg(test)]
+mod desktop_test;
+mod pointer;
+mod preview;
 pub mod stitch;
 
 use std::cell::RefCell;
@@ -60,10 +64,10 @@ const BAR_GAP: i32 = 10;
 
 const SCROLL_TIMER_ID: usize = 1;
 const KEY_POLL_TIMER_ID: usize = 2;
-const INITIAL_CAPTURE_DELAY_MS: u32 = 100;
+const SAMPLE_MS: u32 = 65;
 const KEY_POLL_INTERVAL_MS: u32 = 60;
 const UNCHANGED_STOP_THRESHOLD: u32 = 3;
-const SCROLL_WHEEL_NOTCHES: i32 = 3;
+const IDC_BTN_UNDO: u16 = 3006;
 
 const IDC_BTN_PAUSE_RESUME: u16 = 3001;
 const IDC_BTN_COPY: u16 = 3002;
@@ -108,7 +112,8 @@ pub enum ScrollCaptureAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollMode {
     Running,
-    Paused,
+    Manual,
+    Undone,
     ReachedBottom,
     HeightLimit,
     CaptureFailed,
@@ -395,20 +400,28 @@ fn format_status_text(
     match mode {
         ScrollMode::Running => {
             if frame_count == 0 {
-                "滚动长截图中 · 准备捕获...".to_string()
+                "自动滚动 · 准备捕获...".to_string()
             } else {
-                format!("滚动长截图中 · {} 帧 · {}×{}", frame_count, dims.0, dims.1)
+                format!(
+                    "自动滚动（鼠标请移出工具栏） · {} 帧 · {}×{}",
+                    frame_count, dims.0, dims.1
+                )
             }
         }
-        ScrollMode::Paused => {
-            format!("已暂停（可手动滚动） · {} 帧 · {}×{}", frame_count, dims.0, dims.1)
+        ScrollMode::Manual => {
+            if frame_count == 0 {
+                "正在准备手动滚动…".into()
+            } else {
+                format!(
+                    "在选区内滚动 · 双击复制 · {} 帧 · {}×{}",
+                    frame_count, dims.0, dims.1
+                )
+            }
         }
+        ScrollMode::Undone => "已撤销 · 请回滚到预览末尾附近，按空格恢复手动拼接".into(),
         ScrollMode::CaptureFailed => "截图失败，已暂停 · 按空格重试".into(),
-        ScrollMode::NoOverlap => "无法拼接，已暂停 · 请向上滚动至画面重叠后按空格继续".into(),
-        ScrollMode::HeightLimit => format!(
-            "已达高度上限（{} 像素），请保存后分段截图",
-            dims.1
-        ),
+        ScrollMode::NoOverlap => "拼接已暂停 · 请缓慢回滚至重叠位置，匹配后自动恢复".into(),
+        ScrollMode::HeightLimit => format!("已达高度上限（{} 像素），请保存后分段截图", dims.1),
         ScrollMode::ReachedBottom => {
             if reached_max_frames {
                 format!(
@@ -427,8 +440,10 @@ fn format_status_text(
 
 fn border_color_for_mode(mode: ScrollMode) -> COLORREF {
     match mode {
-        ScrollMode::Running => COLOR_BORDER_ACTIVE,
-        ScrollMode::Paused | ScrollMode::CaptureFailed | ScrollMode::NoOverlap => COLOR_BORDER_PAUSED,
+        ScrollMode::Running | ScrollMode::Manual => COLOR_BORDER_ACTIVE,
+        ScrollMode::Undone | ScrollMode::CaptureFailed | ScrollMode::NoOverlap => {
+            COLOR_BORDER_PAUSED
+        }
         ScrollMode::ReachedBottom | ScrollMode::HeightLimit => COLOR_BORDER_DONE,
     }
 }
@@ -481,7 +496,10 @@ struct ScrollController {
     mode: ScrollMode,
     delay_ms: u32,
     max_frames: usize,
-    first_tick_done: bool,
+    next_auto: std::time::Instant,
+    manual_ticks: u8,
+    pointer_active: bool,
+    preview: HWND,
     capture_failures: u8,
     unchanged_streak: u32,
     reached_max_frames: bool,
@@ -497,14 +515,18 @@ impl ScrollController {
             .as_ref()
             .map(|s| (s.frame_count(), s.dimensions()))
             .unwrap_or((0, (self.region.width() as u32, self.region.height() as u32)));
+        if self.mode == ScrollMode::Manual && !self.pointer_active {
+            return format!("手动滚动 · 按 Enter 复制 · {} 帧 · {}×{}", frames, dims.0, dims.1);
+        }
         format_status_text(self.mode, frames, dims, self.reached_max_frames)
     }
 
     fn pause_button_label(&self) -> &'static str {
         match self.mode {
             ScrollMode::HeightLimit => "已达上限",
-            ScrollMode::Running => "暂停 (Space)",
-            ScrollMode::Paused | ScrollMode::CaptureFailed | ScrollMode::NoOverlap | ScrollMode::ReachedBottom => "继续 (Space)",
+            ScrollMode::Running => "转手动 (空格)",
+            ScrollMode::Manual => "自动 (空格)",
+            _ => "继续 (空格)",
         }
     }
 
@@ -536,23 +558,23 @@ impl ScrollController {
     }
 
     fn toggle_pause_resume(&mut self) -> (HWND, HWND, COLORREF, &'static str) {
-        match self.mode {
-            ScrollMode::HeightLimit => {}
-            ScrollMode::Running => {
-                self.mode = ScrollMode::Paused;
+        self.mode = match self.mode {
+            ScrollMode::HeightLimit => ScrollMode::HeightLimit,
+            ScrollMode::Manual => {
+                self.unchanged_streak=0;
+                self.next_auto = std::time::Instant::now();
+                ScrollMode::Running
             }
-            ScrollMode::Paused | ScrollMode::CaptureFailed | ScrollMode::NoOverlap | ScrollMode::ReachedBottom => {
-                if let Some(st) = self.stitcher.as_ref() {
-                    if st.frame_count() >= self.max_frames {
-                        self.max_frames = self.max_frames.saturating_add(10).min(200);
-                    }
+            _ => {
+                if self.reached_max_frames {
+                    self.max_frames = (self.max_frames + 10).min(200);
                 }
                 self.capture_failures = 0;
                 self.unchanged_streak = 0;
                 self.reached_max_frames = false;
-                self.mode = ScrollMode::Running;
+                ScrollMode::Manual
             }
-        }
+        };
         (
             self.border_hwnd,
             self.btn_pause_hwnd,
@@ -569,8 +591,7 @@ impl ScrollController {
 /// Runs an interactive scrolling long screenshot session over `region_screen`.
 ///
 /// Displays a click-through border strictly outside `region_screen` and a floating dark
-/// control bar outside the capture area, automatically scrolling and stitching until the
-/// bottom or frame cap is reached (or until the user pauses / confirms / cancels).
+/// control bar. Manual scrolling is the default. Space toggles automatic advancement.
 pub fn run_scroll_capture(
     region_screen: RectI,
     config: &AppConfig,
@@ -578,7 +599,7 @@ pub fn run_scroll_capture(
     let region = region_screen.normalized();
     if region.width() < 16 || region.height() < 16 {
         return Err(format!(
-            "scroll capture region too small: {}x{}",
+            "滚动选区至少需要 16×16 像素，当前为 {}×{}",
             region.width(),
             region.height()
         ));
@@ -591,14 +612,14 @@ pub fn run_scroll_capture(
 
     register_scroll_window_classes(hinstance)?;
 
-    let virtual_screen = unsafe {
+    let virtual_screen = preview::monitor(region).unwrap_or_else(|| unsafe {
         RectI::from_xywh(
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
-    };
+    });
 
     let border_rect = compute_border_window_rect(region);
     let bar_rect = compute_control_bar_rect(region, virtual_screen, BAR_WIDTH, BAR_HEIGHT);
@@ -648,10 +669,14 @@ pub fn run_scroll_capture(
         font_status,
         font_btn,
         stitcher: Some(ScrollStitcher::new(ScrollStitcher::DEFAULT_MAX_HEIGHT)),
-        mode: ScrollMode::Running,
+        mode: ScrollMode::Manual,
         delay_ms,
         max_frames,
-        first_tick_done: false,
+        next_auto: std::time::Instant::now(),
+        // Let the selection overlay disappear before sampling the first frame.
+        manual_ticks: 2,
+        pointer_active: false,
+        preview: HWND::default(),
         capture_failures: 0,
         unchanged_streak: 0,
         reached_max_frames: false,
@@ -662,7 +687,7 @@ pub fn run_scroll_capture(
 
     let bar_hwnd = match unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             BAR_WINDOW_CLASS,
             w!("Jietu 滚动长截图"),
             WS_POPUP,
@@ -693,7 +718,10 @@ pub fn run_scroll_capture(
         }
     };
 
-    // Apply Windows 11 rounded corners and create the 5 crisp native owner-drawn buttons.
+    let preview_hwnd = unsafe {
+        preview::create(hinstance, bar_hwnd, region, bar_rect, virtual_screen, state_ptr)
+    };
+    let pointer_guard = pointer::Guard::start(region, bar_rect, bar_hwnd, hinstance);
     let btn_pause_hwnd = create_bar_buttons(bar_hwnd, hinstance);
     unsafe {
         let pref = DWMWCP_ROUNDSMALL;
@@ -704,14 +732,18 @@ pub fn run_scroll_capture(
             size_of::<u32>() as u32,
         );
         if let Ok(mut st) = (*state_ptr).try_borrow_mut() {
+            st.preview = preview_hwnd;
+            st.pointer_active = pointer_guard.is_some();
             st.bar_hwnd = bar_hwnd;
             st.btn_pause_hwnd = btn_pause_hwnd;
         }
         let _ = ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
         let _ = InvalidateRect(bar_hwnd, None, false);
-        let _ = SetTimer(bar_hwnd, SCROLL_TIMER_ID, INITIAL_CAPTURE_DELAY_MS, None);
+        let _ = SetTimer(bar_hwnd, SCROLL_TIMER_ID, SAMPLE_MS, None);
         let _ = SetTimer(bar_hwnd, KEY_POLL_TIMER_ID, KEY_POLL_INTERVAL_MS, None);
     }
+
+
 
     // 3. Run the modal message loop until finished or quit.
     let mut msg = MSG::default();
@@ -747,8 +779,12 @@ pub fn run_scroll_capture(
         }
     }
 
-    // 4. Clean up timers, detach userdata, destroy both windows, and take final action.
+    drop(pointer_guard);
     unsafe {
+        if !preview_hwnd.is_invalid() {
+            SetWindowLongPtrW(preview_hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(preview_hwnd);
+        }
         let _ = KillTimer(bar_hwnd, SCROLL_TIMER_ID);
         let _ = KillTimer(bar_hwnd, KEY_POLL_TIMER_ID);
         SetWindowLongPtrW(bar_hwnd, GWLP_USERDATA, 0);
@@ -825,12 +861,13 @@ fn create_ui_font(height_px: i32, weight: i32) -> FontGuard {
 }
 
 fn create_bar_buttons(bar_hwnd: HWND, hinstance: HINSTANCE) -> HWND {
-    let specs: [(u16, &str, i32); 5] = [
-        (IDC_BTN_PAUSE_RESUME, "暂停 (Space)", 106),
-        (IDC_BTN_COPY, "复制 (Enter)", 106),
-        (IDC_BTN_SAVE, "保存 (Ctrl+S)", 110),
-        (IDC_BTN_PIN, "贴图 (Ctrl+T)", 108),
-        (IDC_BTN_CANCEL, "取消 (Esc)", 96),
+    let specs = [
+        (IDC_BTN_PAUSE_RESUME, "自动 (空格)", 98),
+        (IDC_BTN_UNDO, "撤销", 58),
+        (IDC_BTN_COPY, "复制 (Enter)", 94),
+        (IDC_BTN_SAVE, "保存 (Ctrl+S)", 96),
+        (IDC_BTN_PIN, "贴图 (Ctrl+T)", 96),
+        (IDC_BTN_CANCEL, "取消 (Esc)", 80),
     ];
 
     let mut x = 12;
@@ -958,68 +995,59 @@ fn is_cursor_over_window(hwnd: HWND) -> bool {
     pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
 }
 
-fn synthesize_wheel_down_in_region(region: RectI, bar_hwnd: HWND) {
-    // Do not yank the mouse away if the user is hovering over our control bar to click a button.
-    if is_cursor_over_window(bar_hwnd) {
-        return;
-    }
-
+fn synthesize_wheel_down_in_region(region: RectI) {
     let mut pt = POINT::default();
-    let cursor_inside_region = unsafe { GetCursorPos(&mut pt).is_ok() }
-        && region.contains(pt.x, pt.y);
+    let cursor_inside_region =
+        unsafe { GetCursorPos(&mut pt).is_ok() } && region.contains(pt.x, pt.y);
 
     if !cursor_inside_region {
         let cx = region.left + region.width() / 2;
         let cy = region.top + region.height() / 2;
         unsafe {
-            let _ = SetCursorPos(cx, cy);
+            if SetCursorPos(cx, cy).is_err() {
+                return;
+            }
         }
     }
 
-    let wheel_delta = -(SCROLL_WHEEL_NOTCHES * (WHEEL_DELTA as i32));
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: wheel_delta as u32,
-                dwFlags: MOUSEEVENTF_WHEEL,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
+    pointer::send(-pointer::step_size(region.height()));
+}
+
+fn refresh_undo(bar: HWND) {
     unsafe {
-        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        if let Ok(btn) =
+            windows::Win32::UI::WindowsAndMessaging::GetDlgItem(bar, IDC_BTN_UNDO as i32)
+        {
+            let _ = InvalidateRect(btn, None, false);
+        }
     }
 }
 
 fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
-    let (region, delay_ms, switch_timer, mode_before) = match cell.try_borrow_mut() {
-        Ok(mut st) => {
-            if st.done {
-                return;
+    let (region, mode_before) = match cell.try_borrow_mut() {
+        Ok(mut st) if !st.done => {
+            if st.mode == ScrollMode::Running {
+                let now = std::time::Instant::now();
+                if now < st.next_auto || is_cursor_over_window(bar_hwnd) {
+                    return;
+                }
+                st.next_auto = now + std::time::Duration::from_millis(st.delay_ms as u64);
             }
-            let switch = if !st.first_tick_done {
-                st.first_tick_done = true;
-                true
-            } else {
-                false
-            };
-            (st.region, st.delay_ms, switch, st.mode)
+            if st.mode == ScrollMode::Manual {
+                // Poll slowly while idle; wheel input immediately restores the fast cadence.
+                st.manual_ticks = st.manual_ticks.saturating_sub(1);
+                if st.manual_ticks > 0 {
+                    return;
+                }
+            }
+            (st.region, st.mode)
         }
-        Err(_) => return,
+        _ => return,
     };
-
-    if switch_timer {
-        unsafe {
-            let _ = SetTimer(bar_hwnd, SCROLL_TIMER_ID, delay_ms, None);
-        }
-    }
-
-    // Do not capture or scroll when already finished at bottom; wait for user action or resume.
-    if !matches!(mode_before, ScrollMode::Running | ScrollMode::Paused) {
+    if !matches!(
+        mode_before,
+        ScrollMode::Running | ScrollMode::Manual | ScrollMode::NoOverlap
+    ) {
         return;
     }
 
@@ -1041,35 +1069,43 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
 
                 let frames = st.stitcher.as_ref().map(|s| s.frame_count()).unwrap_or(0);
 
-                match st.mode {
-                    _ if st.stitcher.as_ref().is_some_and(ScrollStitcher::at_height_limit) => {
-                        st.mode = ScrollMode::HeightLimit;
-                    }
-                    _ if matches!(outcome, StitchOutcome::NoOverlap { .. }) => {
-                        st.mode = ScrollMode::NoOverlap;
-                    }
-                    ScrollMode::Running => match outcome {
-                        StitchOutcome::Unchanged => {
-                            st.unchanged_streak += 1;
-                            if st.unchanged_streak >= UNCHANGED_STOP_THRESHOLD {
-                                st.mode = ScrollMode::ReachedBottom;
-                            }
+                if matches!(
+                    outcome,
+                    StitchOutcome::FirstFrame | StitchOutcome::Appended { .. }
+                ) {
+                    if !st.preview.is_invalid() {
+                        unsafe {
+                            let _ = InvalidateRect(st.preview, None, false);
                         }
-                        StitchOutcome::FirstFrame
-                        | StitchOutcome::Appended { .. }
-                        | StitchOutcome::NoOverlap { .. } => {
-                            st.unchanged_streak = 0;
-                            if frames >= st.max_frames {
-                                st.reached_max_frames = true;
-                                st.mode = ScrollMode::ReachedBottom;
-                            }
-                        }
-                    },
-                    ScrollMode::Paused if frames >= st.max_frames => {
-                        st.reached_max_frames = true;
+                    }
+                    refresh_undo(bar_hwnd);
+                } else if st.mode == ScrollMode::Manual && outcome == StitchOutcome::Unchanged {
+                    st.unchanged_streak = st.unchanged_streak.saturating_add(1);
+                    if st.pointer_active && st.unchanged_streak >= 8 {
+                        st.manual_ticks = 4;
+                    }
+                    return;
+                }
+                if st
+                    .stitcher
+                    .as_ref()
+                    .is_some_and(ScrollStitcher::at_height_limit)
+                {
+                    st.mode = ScrollMode::HeightLimit;
+                } else if frames >= st.max_frames {
+                    st.reached_max_frames = true;
+                    st.mode = ScrollMode::ReachedBottom;
+                } else if matches!(outcome, StitchOutcome::NoOverlap { .. }) {
+                    st.mode = ScrollMode::NoOverlap;
+                } else if st.mode == ScrollMode::NoOverlap {
+                    st.mode = ScrollMode::Manual;
+                } else if st.mode == ScrollMode::Running && outcome == StitchOutcome::Unchanged {
+                    st.unchanged_streak = st.unchanged_streak.saturating_add(1);
+                    if st.unchanged_streak >= UNCHANGED_STOP_THRESHOLD {
                         st.mode = ScrollMode::ReachedBottom;
                     }
-                    _ => {}
+                } else {
+                    st.unchanged_streak = 0;
                 }
             } else {
                 st.capture_failures += 1;
@@ -1086,7 +1122,10 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
                 border_color_for_mode(st.mode),
                 st.pause_button_label(),
             );
-            (st.mode == ScrollMode::Running && st.capture_failures == 0, sync)
+            (
+                st.mode == ScrollMode::Running && st.capture_failures == 0,
+                sync,
+            )
         }
         Err(_) => return,
     };
@@ -1101,7 +1140,7 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
     }
 
     if should_scroll {
-        synthesize_wheel_down_in_region(region, bar_hwnd);
+        synthesize_wheel_down_in_region(region);
     }
 }
 
@@ -1244,6 +1283,39 @@ unsafe extern "system" fn bar_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        pointer::COPY => {
+            let manual = cell.try_borrow_mut().is_ok_and(|mut st| {
+                st.manual_ticks = 0;
+                st.mode == ScrollMode::Manual
+            });
+            if manual {
+                on_scroll_timer(hwnd, cell);
+            }
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.finish_with_image(FinishKind::Copy);
+            }
+            LRESULT(0)
+        }
+        pointer::STEP => {
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                if st.stitcher.as_ref().is_some_and(|s| s.frame_count() > 0) {
+                    st.manual_ticks = 0;
+                }
+                st.unchanged_streak = 0;
+            }
+            if lparam.0 == 0 {
+                return LRESULT(0);
+            }
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor).is_ok()
+                && cell
+                    .try_borrow()
+                    .is_ok_and(|st| st.region.contains(cursor.x, cursor.y))
+            {
+                pointer::send(lparam.0 as i32);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             match wparam.0 {
                 SCROLL_TIMER_ID => on_scroll_timer(hwnd, cell),
@@ -1255,6 +1327,23 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_COMMAND => {
             let cmd = (wparam.0 & 0xFFFF) as u16;
             match cmd {
+                IDC_BTN_UNDO => {
+                    let update = cell.try_borrow_mut().ok().and_then(|mut st| {
+                        if !st.stitcher.as_mut()?.undo_last() {
+                            return None;
+                        }
+                        st.mode = ScrollMode::Undone;
+                        st.reached_max_frames = false;
+                        if !st.preview.is_invalid() {
+                            let _ = InvalidateRect(st.preview, None, false);
+                        }
+                        Some((st.border_hwnd, st.btn_pause_hwnd, st.pause_button_label()))
+                    });
+                    if let Some((border, btn, label)) = update {
+                        apply_mode_ui_update(hwnd, border, btn, COLOR_BORDER_PAUSED, label);
+                        refresh_undo(hwnd);
+                    }
+                }
                 IDC_BTN_PAUSE_RESUME => {
                     let ui_update = cell
                         .try_borrow_mut()
@@ -1408,6 +1497,11 @@ unsafe fn draw_bar_button(dis: &DRAWITEMSTRUCT, cell: &RefCell<ScrollController>
         Ok(st) => {
             let lbl = match id {
                 IDC_BTN_PAUSE_RESUME => st.pause_button_label(),
+                IDC_BTN_UNDO => if st.stitcher.as_ref().is_some_and(ScrollStitcher::can_undo) {
+                    "撤销"
+                } else {
+                    "—"
+                },
                 IDC_BTN_COPY => "复制 (Enter)",
                 IDC_BTN_SAVE => "保存 (Ctrl+S)",
                 IDC_BTN_PIN => "贴图 (Ctrl+T)",
@@ -1562,8 +1656,8 @@ mod tests {
         let running = format_status_text(ScrollMode::Running, 3, (800, 2140), false);
         assert!(running.contains("3 帧") && running.contains("800×2140"));
 
-        let paused = format_status_text(ScrollMode::Paused, 5, (800, 3000), false);
-        assert!(paused.contains("已暂停") && paused.contains("5 帧"));
+        let paused = format_status_text(ScrollMode::Manual, 5, (800, 3000), false);
+        assert!(paused.contains("在选区内滚动") && paused.contains("5 帧"));
 
         let bottom = format_status_text(ScrollMode::ReachedBottom, 8, (800, 4200), false);
         assert!(bottom.contains("已到达底部"));
