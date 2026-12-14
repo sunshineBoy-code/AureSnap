@@ -279,7 +279,7 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
             );
             if custom {
                 c.card(124, 124);
-                c.text(c.rect(155, 128, 335, 20), "OpenAI 兼容服务", 17, INK, false);
+                c.text(c.rect(155, 128, 262, 20), "OpenAI 兼容服务", 17, INK, false);
                 for (y, title) in [(157, "请求地址"), (188, "模型名称"), (219, "API Key")] {
                     c.label(y, title);
                     c.edit(223, y, if y == 219 { 183 } else { 273 });
@@ -288,7 +288,7 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
                 c.symbol(c.rect(146, 252, 15, 19), 0xe72e, 14, 0x995218);
                 c.text(
                     c.rect(164, 253, 349, 17),
-                    "API Key 可留空。填写后明文保存在 config.toml，请勿分享该文件。",
+                    "API Key 可留空。密钥由 Windows 当前用户加密保护，请勿分享配置。",
                     13,
                     0x88450e,
                     false,

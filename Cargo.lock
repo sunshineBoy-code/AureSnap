@@ -69,7 +69,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hg-prism"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "base64",
  "jpeg-encoder",
@@ -77,6 +77,7 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+ "toml_edit",
  "windows",
 ]
 

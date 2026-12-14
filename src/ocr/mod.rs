@@ -949,20 +949,19 @@ pub fn extract_selected_text(lines: &[OcrLineBox], start: (f32, f32), end: (f32,
     out_lines.join("\n")
 }
 
-pub fn display_result(result: Result<String, String>, translate: bool) -> (String, bool) {
+pub fn recognized_text(result: Result<String, String>) -> Result<String, String> {
     match result {
-        Ok(text) if !text.trim().is_empty() => (text, translate),
-        Ok(_) => ("未识别到文字".into(), false),
-        Err(err) => (format!("OCR 识别失败：{err}"), false),
+        Ok(text) if !text.trim().is_empty() => Ok(text),
+        Ok(_) => Err("未识别到文字".into()),
+        Err(err) => Err(format!("OCR 识别失败：{err}")),
     }
 }
 
 #[test]
-fn auto_translate_only_recognized_text() {
-    assert!(!display_result(Err("failed".into()), true).1);
-    assert!(!display_result(Ok(" ".into()), true).1);
-    assert!(display_result(Ok("文字".into()), true).1);
-    assert!(!display_result(Ok("文字".into()), false).1);
+fn only_recognized_text_is_content() {
+    assert!(recognized_text(Err("failed".into())).is_err());
+    assert!(recognized_text(Ok(" ".into())).is_err());
+    assert_eq!(recognized_text(Ok("文字".into())).unwrap(), "文字");
 }
 
 #[cfg(test)]

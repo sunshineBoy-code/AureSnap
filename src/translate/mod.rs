@@ -964,15 +964,18 @@ pub fn parse_deepl_response(body: &str, target_lang: &str) -> Result<Translation
 
 /// Parses an OpenAI-compatible `/chat/completions` JSON response.
 pub fn parse_openai_response(body: &str, target_lang: &str) -> Result<TranslationResult, String> {
-    let root: Value =
-        serde_json::from_str(body).map_err(|e| format!("解析自定义 AI API 响应失败: {e}"))?;
+    let root: Value = serde_json::from_str(body).map_err(|_| "AI 返回格式无效")?;
 
-    if let Some(err_msg) = root
-        .get("error")
-        .and_then(|e| e.get("message"))
-        .and_then(|m| m.as_str())
+    if root.get("error").is_some_and(|v| !v.is_null()) {
+        return Err("AI 接口返回错误，请检查模型和密钥".into());
+    }
+    match root
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
     {
-        return Err(format!("自定义 AI API 错误: {err_msg}"));
+        Some("length" | "max_tokens") => return Err("AI 输出已截断，请缩小选区或分段处理".into()),
+        Some("content_filter") => return Err("AI 服务过滤了输出，未获得完整结果".into()),
+        _ => {}
     }
 
     let content = root
@@ -1078,6 +1081,39 @@ pub(crate) fn recognize_with_ai(
     })
 }
 
+pub(crate) fn test_connection(
+    vision: bool,
+    url: String,
+    model: String,
+    key: String,
+) -> Result<(), String> {
+    if vision {
+        let cfg = AppConfig {
+            ocr_api_url: url,
+            ocr_model: model,
+            ocr_api_key: key,
+            ..Default::default()
+        };
+        let image = crate::types::CapturedImage {
+            origin_x: 0,
+            origin_y: 0,
+            width: 128,
+            height: 128,
+            bgra: vec![255; 128 * 128 * 4],
+        };
+        recognize_with_ai(&image, &cfg)?;
+    } else {
+        let cfg = AppConfig {
+            translate_api_url: url,
+            translate_model: model,
+            translate_api_key: key,
+            ..Default::default()
+        };
+        translate_via_openai("Hello", &cfg, "zh-CN")?;
+    }
+    Ok(())
+}
+
 fn chat(
     api_url: &str,
     api_key: &str,
@@ -1113,7 +1149,6 @@ fn chat(
         return Err(format!("AI 接口返回 HTTP {status}，请检查地址、模型和密钥"));
     }
     parse_openai_response(&body_str, target_lang)
-        .map_err(|_| "AI 未返回有效内容，请检查模型和接口格式".into())
 }
 
 fn translate_chunked<F>(
@@ -1539,7 +1574,7 @@ mod tests {
             ..Default::default()
         };
         let server = std::thread::spawn(move || {
-            for i in 0..3 {
+            for i in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&mut stream);
                 let mut headers = String::new();
@@ -1548,7 +1583,10 @@ mod tests {
                 }
                 assert!(headers.starts_with("POST /v1/chat/completions "));
                 let headers = headers.to_ascii_lowercase();
-                assert_eq!(headers.contains("authorization: bearer dummy"), i == 0);
+                assert_eq!(
+                    headers.contains("authorization: bearer dummy"),
+                    matches!(i, 0 | 3)
+                );
                 let len = headers
                     .lines()
                     .find_map(|l| l.strip_prefix("content-length:"))
@@ -1557,7 +1595,7 @@ mod tests {
                 reader.read_exact(&mut data).unwrap();
                 let req: Value = serde_json::from_slice(&data).unwrap();
                 let content = &req["messages"][1]["content"];
-                if i == 0 {
+                if matches!(i, 0 | 3) {
                     assert_eq!(req["model"], "vision");
                     assert!(content[1]["image_url"]["url"]
                         .as_str()
@@ -1568,7 +1606,7 @@ mod tests {
                     assert_eq!(content, "Hello");
                 }
                 let status = if i == 2 { "401 Unauthorized" } else { "200 OK" };
-                let reply = ["Hello", "你好", "dummy"][i];
+                let reply = ["Hello", "你好", "dummy", "[NO_TEXT]", "你好"][i];
                 let body = json!({"choices":[{"message":{"content":reply}}]}).to_string();
                 write!(
                     stream,
@@ -1592,6 +1630,14 @@ mod tests {
         );
         let err = translate_text(&text, &cfg, None).unwrap_err();
         assert!(err.contains("401") && !err.contains("dummy"));
+        test_connection(true, cfg.ocr_api_url, cfg.ocr_model, cfg.ocr_api_key).unwrap();
+        test_connection(
+            false,
+            cfg.translate_api_url,
+            cfg.translate_model,
+            cfg.translate_api_key,
+        )
+        .unwrap();
         server.join().unwrap();
     }
 
@@ -1715,7 +1761,12 @@ mod tests {
 
         let api_err = r#"{"error":{"message":"Invalid API key"}}"#;
         let err = parse_openai_response(api_err, "zh-CN").unwrap_err();
-        assert!(err.contains("Invalid API key"));
+        assert!(!err.contains("Invalid API key"));
+        let truncated =
+            r#"{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}"#;
+        assert!(parse_openai_response(truncated, "en")
+            .unwrap_err()
+            .contains("截断"));
     }
 
     #[test]

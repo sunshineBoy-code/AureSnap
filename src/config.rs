@@ -109,15 +109,35 @@ pub fn config_path() -> PathBuf {
     base.join("jietu").join("config.toml")
 }
 
+mod secrets;
+
 impl AppConfig {
+    fn keys_mut(&mut self) -> [&mut String; 3] {
+        [
+            &mut self.ocr_api_key,
+            &mut self.translate_api_key,
+            &mut self.deepl_api_key,
+        ]
+    }
+
+    pub fn load_at_startup() -> Result<Self, String> {
+        let path = config_path();
+        secrets::migrate(&path)?;
+        Self::load_from_path(&path)
+    }
+
     pub fn load() -> Result<Self, String> {
         Self::load_from_path(&config_path())
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("读取配置失败：{e}"))?;
-        toml::from_str(&content).map_err(|e| format!("配置格式错误：{e}"))
+        let content = fs::read_to_string(path).map_err(|e| format!("读取配置失败：{e}"))?;
+        let mut cfg: Self =
+            toml::from_str(&content).map_err(|_| "配置格式错误，请检查 config.toml".to_string())?;
+        for key in cfg.keys_mut() {
+            secrets::decrypt(key)?;
+        }
+        Ok(cfg)
     }
 
     /// Saves configuration to `config_path()`, creating parent directories if needed.
@@ -131,8 +151,12 @@ impl AppConfig {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create config directory: {e}"))?;
         }
-        let serialized =
-            toml::to_string_pretty(self).map_err(|e| format!("failed to serialize config: {e}"))?;
+        let mut disk = self.clone();
+        for key in disk.keys_mut() {
+            *key = secrets::encrypt(key)?;
+        }
+        let serialized = toml::to_string_pretty(&disk)
+            .map_err(|e| format!("failed to serialize config: {e}"))?;
         crate::platform::atomic_write(path, serialized.as_bytes())
             .map_err(|e| format!("写入配置文件失败：{e}"))
     }

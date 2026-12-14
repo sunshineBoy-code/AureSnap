@@ -546,6 +546,16 @@ fn target_display_name(target_lang: &str) -> &'static str {
     }
 }
 
+fn enable_copy_translation(hwnd: HWND, enabled: bool) {
+    unsafe {
+        if let Ok(button) =
+            windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, IDC_BTN_COPY_TRANS as i32)
+        {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(button, enabled);
+        }
+    }
+}
+
 fn start_translation(
     hwnd: HWND,
     cell: &RefCell<ResultWindowState>,
@@ -559,6 +569,7 @@ fn start_translation(
         return;
     };
 
+    enable_copy_translation(hwnd, false);
     let source_text = get_window_text_utf8(ocr_edit);
     let source_trimmed = source_text.trim();
     if source_trimmed.is_empty() {
@@ -575,7 +586,7 @@ fn start_translation(
 
     let resolved_target = translate::detect_target_lang(source_trimmed, target_lang);
 
-    let (req_id, cfg, cancelled, pending, latest_req) = {
+    let (req_id, cancelled, pending, latest_req) = {
         let Ok(mut st) = cell.try_borrow_mut() else {
             return;
         };
@@ -585,7 +596,6 @@ fn start_translation(
         st.last_translation_failed = false;
         (
             req_id,
-            st.config.clone(),
             Arc::clone(&st.cancelled),
             Arc::clone(&st.pending_result),
             Arc::clone(&st.latest_request_id),
@@ -608,12 +618,15 @@ fn start_translation(
     let hwnd_raw = hwnd.0 as usize;
 
     thread::spawn(move || {
-        let result = translate::translate_text_with_engine(
-            &source_text,
-            &cfg,
-            engine_opt.as_deref(),
-            Some(&target),
-        );
+        let result = AppConfig::load().and_then(|cfg| {
+            if engine_opt
+                .as_deref()
+                .is_some_and(|id| id != cfg.translate_engine)
+            {
+                return Err("翻译服务已更改，请重新选择服务或打开新的结果窗口".into());
+            }
+            translate::translate_text_with_engine(&source_text, &cfg, None, Some(&target))
+        });
         if !store_translation_if_latest(&pending, &latest_req, &cancelled, req_id, result) {
             return;
         }
@@ -772,8 +785,10 @@ pub fn recognize_selection(
         show_result(owner, String::new(), Some(image), translate, cfg);
     } else {
         let result = crate::ocr::recognize_image(&image, &cfg.ocr_language);
-        let (text, translate) = crate::ocr::display_result(result, translate);
-        show_ocr_result_window(owner, text, translate, cfg);
+        match crate::ocr::recognized_text(result) {
+            Ok(text) => show_ocr_result_window(owner, text, translate, cfg),
+            Err(message) => crate::platform::tray::show_balloon_tip(owner, "文字识别", &message),
+        }
     }
 }
 
@@ -1103,6 +1118,7 @@ fn show_result(
     };
     layout_controls(hwnd, children);
 
+    enable_copy_translation(hwnd, false);
     if let Some(image) = image {
         set_window_text_utf8(ocr_label, "正在使用 AI 识别文字…");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1314,6 +1330,7 @@ unsafe extern "system" fn result_wnd_proc(
                     let handles = cell
                         .try_borrow()
                         .ok()
+                        .filter(|st| !st.last_translation_failed)
                         .map(|st| (st.trans_edit, st.trans_label));
                     if let Some((trans_edit, trans_label)) = handles {
                         let text = get_window_text_utf8(trans_edit);
@@ -1482,6 +1499,7 @@ unsafe extern "system" fn result_wnd_proc(
                         // Borrow dropped before SetWindowTextW so WM_CTLCOLORSTATIC succeeds.
                         set_window_text_utf8(trans_label, &label_text);
                         set_window_text_utf8(trans_edit, &body_text);
+                        enable_copy_translation(hwnd, !failed);
                     }
                 }
             }

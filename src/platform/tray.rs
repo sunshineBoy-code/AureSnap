@@ -824,11 +824,17 @@ fn save_copy(img: &CapturedImage, cfg: &AppConfig) -> Result<PathBuf, String> {
     }
     let ext = if is_jpeg_ext(&cfg.default_save_format) { "jpg" } else { "png" };
     let stem = default_save_stem();
+    let bytes = if ext == "jpg" {
+        img.encode_jpeg(cfg.jpeg_quality)?
+    } else {
+        img.encode_png()?
+    };
     for index in 0u32.. {
         let path = dir.join(format!("{stem}_{index:03}.{ext}"));
-        if !path.try_exists().map_err(|e| e.to_string())? {
-            save_image_to_file(img, &path, cfg.jpeg_quality)?;
-            return Ok(path);
+        match super::write_atomic(&path, &bytes, false) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("写入图片失败：{e}")),
         }
     }
     unreachable!()

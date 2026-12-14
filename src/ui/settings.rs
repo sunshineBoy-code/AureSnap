@@ -54,6 +54,8 @@ const LOCAL: i32 = 41;
 const VISION: i32 = 42;
 const NETWORK: i32 = 43;
 const CUSTOM: i32 = 44;
+const TEST_OCR: i32 = 45;
+const TEST_TRANS: i32 = 46;
 const NAV: i32 = 100;
 const PAGES: [&str; 8] = [
     "通用",
@@ -74,9 +76,10 @@ const EDIT_PAGES: [&[i32]; 8] = [
     &[COLOR, STROKE, FONT, MOSAIC],
     &[ZOOM, OPACITY],
     &[
-        LOCAL, VISION, OCR, OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR,
+        TEST_OCR, LOCAL, VISION, OCR, OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR,
     ],
     &[
+        TEST_TRANS,
         TARGET,
         NETWORK,
         CUSTOM,
@@ -210,6 +213,9 @@ fn template() -> Vec<u32> {
         );
         add(show, BUTTON, BS_OWNERDRAW, [414, 216, 41, 20], "查看");
         add(clear, BUTTON, BS_OWNERDRAW, [459, 216, 41, 20], "清除");
+    }
+    for id in [TEST_OCR, TEST_TRANS] {
+        add(id, BUTTON, BS_OWNERDRAW, [430, 128, 70, 19], "测试连接");
     }
     add(
         RESET,
@@ -386,6 +392,40 @@ unsafe fn pick(hwnd: HWND, id: i32) {
     }
 }
 
+fn invalid(hwnd: HWND, id: i32, message: String) -> String {
+    if let Some(page) = EDIT_PAGES.iter().position(|ids| ids.contains(&id)) {
+        show_page(hwnd, (state(hwnd) & !PAGE_MASK) | page as isize);
+        unsafe {
+            if let Ok(control) = GetDlgItem(hwnd, id) {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(control);
+                SendDlgItemMessageW(
+                    hwnd,
+                    id,
+                    windows::Win32::UI::Controls::EM_SETSEL,
+                    WPARAM(0),
+                    LPARAM(-1),
+                );
+            }
+        }
+    }
+    message
+}
+
+fn validate_profile(hwnd: HWND, url_id: i32) -> Result<(), String> {
+    let model = text(hwnd, url_id + 1);
+    let key = text(hwnd, url_id + 2);
+    crate::translate::validate_ai(&text(hwnd, url_id), &model, &key).map_err(|e| {
+        let field = if model.is_empty() {
+            url_id + 1
+        } else if key.chars().any(char::is_control) {
+            url_id + 2
+        } else {
+            url_id
+        };
+        invalid(hwnd, field, e)
+    })
+}
+
 fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
     macro_rules! number {
         ($id:expr, $min:expr, $max:expr, $name:literal) => {
@@ -393,14 +433,24 @@ fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
                 .parse()
                 .ok()
                 .filter(|v| ($min..=$max).contains(v))
-                .ok_or_else(|| format!("{}请输入 {} 到 {} 之间的数值", $name, $min, $max))?
+                .ok_or_else(|| {
+                    invalid(
+                        hwnd,
+                        $id,
+                        format!("{}请输入 {} 到 {} 之间的数值", $name, $min, $max),
+                    )
+                })?
         };
     }
     c.auto_save = checked(hwnd, AUTO);
     c.save_directory = text(hwnd, DIRECTORY);
     let dir = std::path::Path::new(&c.save_directory);
     if c.auto_save && !(dir.is_absolute() && dir.is_dir()) {
-        return Err("开启自动保存前，请选择可用的文件夹".into());
+        return Err(invalid(
+            hwnd,
+            DIRECTORY,
+            "开启自动保存前，请选择可用的文件夹".into(),
+        ));
     }
     c.auto_check_updates = checked(hwnd, UPDATES);
     c.default_save_format = selected(hwnd, FORMAT, FORMATS);
@@ -409,7 +459,11 @@ fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
     c.default_color = text(hwnd, COLOR);
     if !c.default_color.is_ascii() || crate::types::ColorRgba::from_hex(&c.default_color).is_none()
     {
-        return Err("请使用十六进制颜色，例如 #FF3B30".into());
+        return Err(invalid(
+            hwnd,
+            COLOR,
+            "请使用十六进制颜色，例如 #FF3B30".into(),
+        ));
     }
     c.default_stroke_width = number!(STROKE, 1.0f32, 24.0, "线宽");
     c.default_font_size = number!(FONT, 10.0f32, 96.0, "字号");
@@ -430,16 +484,10 @@ fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
     c.translate_model = text(hwnd, TRANS_MODEL);
     c.translate_api_key = text(hwnd, TRANS_KEY);
     if c.ai_ocr {
-        crate::translate::validate_ai(&c.ocr_api_url, &c.ocr_model, &c.ocr_api_key)
-            .map_err(|e| format!("文字识别：{e}"))?;
+        validate_profile(hwnd, OCR_URL).map_err(|e| format!("文字识别：{e}"))?;
     }
     c.translate_engine = if state(hwnd) & TRANSLATOR != 0 {
-        crate::translate::validate_ai(
-            &c.translate_api_url,
-            &c.translate_model,
-            &c.translate_api_key,
-        )
-        .map_err(|e| format!("翻译服务：{e}"))?;
+        validate_profile(hwnd, TRANS_URL).map_err(|e| format!("翻译服务：{e}"))?;
         "openai".into()
     } else {
         let engine = selected(hwnd, ENGINE, BUILTINS);
@@ -485,8 +533,8 @@ fn visible(id: i32, flags: isize) -> bool {
     match id {
         OCR => flags & AI == 0,
         ENGINE => flags & TRANSLATOR == 0,
-        OCR_URL..=OCR_CLEAR => flags & AI != 0,
-        TRANS_URL..=TRANS_CLEAR => flags & TRANSLATOR != 0,
+        TEST_OCR | OCR_URL..=OCR_CLEAR => flags & AI != 0,
+        TEST_TRANS | TRANS_URL..=TRANS_CLEAR => flags & TRANSLATOR != 0,
         _ => true,
     }
 }
@@ -546,6 +594,21 @@ fn dirty(hwnd: HWND) {
         }
     }
 }
+mod probe;
+
+unsafe fn cancel(hwnd: HWND) {
+    if state(hwnd) & DIRTY == 0
+        || MessageBoxW(
+            hwnd,
+            w!("设置尚未保存，确定放弃修改吗？"),
+            w!("HG Prism 设置"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    {
+        let _ = EndDialog(hwnd, 2);
+    }
+}
+
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     match msg {
         WM_INITDIALOG => {
@@ -555,6 +618,12 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 tray::is_autostart_enabled(),
             );
             show_page(hwnd, state(hwnd));
+        }
+        WM_CLOSE => cancel(hwnd),
+        WM_TIMER if wp.0 == probe::TIMER => probe::poll(hwnd),
+        WM_DESTROY => {
+            probe::clear(hwnd);
+            return 0;
         }
         WM_PAINT => return paint::window(hwnd),
         WM_ERASEBKGND => return 1,
@@ -594,6 +663,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     set(hwnd, id - 2, "");
                     mask(hwnd, id - 2, true);
                 }
+                TEST_OCR | TEST_TRANS => probe::start(hwnd, id),
                 RESET => {
                     populate_page(
                         hwnd,
@@ -632,9 +702,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     }
                     let _ = EndDialog(hwnd, id as isize);
                 }
-                2 => {
-                    let _ = EndDialog(hwnd, 2);
-                }
+                2 => cancel(hwnd),
                 _ => return 0,
             }
         }
@@ -705,15 +773,19 @@ mod tests {
         let click = |id: i32| unsafe {
             SendMessageW(hwnd, WM_COMMAND, WPARAM(id as usize), LPARAM(0));
         };
+        assert_eq!(state(hwnd) & DIRTY, 0);
         for id in [STARTUP, UPDATES, AUTO] {
             let initial = checked(hwnd, id);
             click(id);
             assert_ne!(checked(hwnd, id), initial);
+            assert_ne!(state(hwnd) & DIRTY, 0);
             click(id);
             assert_eq!(checked(hwnd, id), initial);
         }
         click(NAV + 5);
+        assert!(!visible(TEST_OCR, state(hwnd)));
         click(VISION);
+        assert!(visible(TEST_OCR, state(hwnd)));
         assert!(read_form(hwnd, cfg.clone()).is_err());
         set(hwnd, OCR_URL, "https://example.org/v1");
         set(hwnd, OCR_KEY, "test-key");
@@ -730,9 +802,11 @@ mod tests {
         assert_eq!(read_form(hwnd, custom.clone()).unwrap(), custom);
         set(hwnd, QUALITY, "101");
         assert!(read_form(hwnd, cfg.clone()).is_err());
+        assert_eq!(state(hwnd) & PAGE_MASK, 2);
         set(hwnd, QUALITY, "90");
         set(hwnd, COLOR, "中文");
         assert!(read_form(hwnd, cfg.clone()).is_err());
+        assert_eq!(state(hwnd) & PAGE_MASK, 3);
         populate(hwnd, &AppConfig::default(), false);
         assert_eq!(
             read_form(hwnd, AppConfig::default()).unwrap(),
