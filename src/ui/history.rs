@@ -7,6 +7,12 @@ use crate::{
 };
 use std::{
     cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{sync_channel, SyncSender},
+    },
+    thread::{Builder, JoinHandle},
     fs,
     path::{Path, PathBuf},
 };
@@ -62,23 +68,115 @@ fn entries(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+// The UI thread owns the queue. Closing it before clear, preview or exit
+// drains all earlier writes so a deleted capture cannot reappear.
+const PENDING_BYTES: usize = 128 * 1024 * 1024;
+struct Writer {
+    tx: SyncSender<(String, Arc<CapturedImage>)>,
+    pending: Arc<AtomicUsize>,
+    handle: JoinHandle<()>,
+}
+impl Writer {
+    fn new(hwnd: HWND, dir: PathBuf) -> Result<Self, String> {
+        let (tx, rx) = sync_channel::<(String, Arc<CapturedImage>)>(4);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let bytes = pending.clone();
+        let owner = hwnd.0 as usize;
+        let handle = Builder::new()
+            .name("history".into())
+            .spawn(move || {
+                for (stem, img) in rx {
+                    let size = img.bgra.len();
+                    let result = store(&dir, &img, &stem);
+                    drop(img);
+                    bytes.fetch_sub(size, Ordering::Relaxed);
+                    if let Err(err) = result {
+                        tray::show_balloon_tip(HWND(owner as _), "历史记录未保存", &err);
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            tx,
+            pending,
+            handle,
+        })
+    }
+    fn push(&self, img: Arc<CapturedImage>) -> Result<(), String> {
+        let size = img.bgra.len();
+        if size > PENDING_BYTES {
+            return Err("图片超过 128 MiB，已跳过历史记录".into());
+        }
+        if self.pending.load(Ordering::Relaxed) > PENDING_BYTES - size {
+            return Err("后台保存队列已满，本次截图未加入历史".into());
+        }
+        self.pending.fetch_add(size, Ordering::Relaxed);
+        self.tx
+            .try_send((tray::default_save_stem(), img))
+            .map_err(|_| {
+                self.pending.fetch_sub(size, Ordering::Relaxed);
+                "后台保存队列不可用，本次截图未加入历史".into()
+            })
+    }
+    fn finish(self) {
+        drop(self.tx);
+        let _ = self.handle.join();
+    }
+}
+thread_local! {static WRITER:RefCell<Option<Writer>>=const{RefCell::new(None)};}
+pub(crate) fn flush() {
+    if let Some(writer) = WRITER.with(|w| w.take()) {
+        writer.finish();
+    }
+}
+pub(crate) fn cleanup_pending() -> bool {
+    directory().join(".clear-pending").is_file()
+}
+
 pub(crate) fn clear() -> Result<(), String> {
-    clear_in(&directory())
+    flush();
+    clear_disabled(&directory())
+}
+
+fn clear_disabled(dir: &Path) -> Result<(), String> {
+    if !dir.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let marker = dir.join(".clear-pending");
+    // Only retry a requested purge. A missing or reset config is not consent.
+    let marked = crate::platform::atomic_write(&marker, b"1");
+    let result = clear_in(dir);
+    match result {
+        Ok(()) => {
+            if marker.exists() {
+                fs::remove_file(marker).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        Err(e) if marked.is_ok() || marker.is_file() => {
+            Err(format!("{e}，关闭记录期间将在下次启动时重试"))
+        }
+        Err(e) => Err(format!("{e}，无法记录重试，请在截图历史中手动清空")),
+    }
 }
 fn clear_in(dir: &Path) -> Result<(), String> {
+    let mut failed = 0;
     for path in entries(dir).map_err(|e| e.to_string())? {
-        fs::remove_file(path).map_err(|e| e.to_string())?;
+        if fs::remove_file(path).is_err() {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return Err(format!("仍有 {failed} 张截图未删除"));
     }
     Ok(())
 }
-
-fn store(dir: &Path, img: &CapturedImage) -> Result<(), String> {
+fn store(dir: &Path, img: &CapturedImage, stem: &str) -> Result<(), String> {
     if img.bgra.len() > 128 * 1024 * 1024 {
         return Err("图片超过 128 MiB，已跳过历史记录".into());
     }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let encrypted = config::secrets::transform(&img.encode_png()?, true)?;
-    let stem = tray::default_save_stem();
     // Never reuse a deleted low suffix while newer entries exist in this second.
     let next = entries(dir)
         .map_err(|e| e.to_string())?
@@ -86,7 +184,7 @@ fn store(dir: &Path, img: &CapturedImage) -> Result<(), String> {
         .filter_map(|p| {
             p.file_stem()?
                 .to_str()?
-                .strip_prefix(&stem)?
+                .strip_prefix(stem)?
                 .strip_prefix('_')?
                 .parse::<usize>()
                 .ok()
@@ -119,11 +217,22 @@ fn store(dir: &Path, img: &CapturedImage) -> Result<(), String> {
     Err("写入历史记录失败，请稍后重试".into())
 }
 
-pub(crate) fn record(hwnd: HWND, img: &CapturedImage, cfg: &AppConfig) {
-    if cfg.capture_history {
-        if let Err(err) = store(&directory(), img) {
-            tray::show_balloon_tip(hwnd, "历史记录未保存", &err);
+pub(crate) fn record(hwnd: HWND, img: Arc<CapturedImage>, cfg: &AppConfig) {
+    if !cfg.capture_history {
+        return;
+    }
+    let result = WRITER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(writer) = slot.as_ref() {
+            return writer.push(img);
         }
+        let writer = Writer::new(hwnd, directory())?;
+        let result = writer.push(img);
+        *slot = Some(writer);
+        result
+    });
+    if let Err(err) = result {
+        tray::show_balloon_tip(hwnd, "历史记录未保存", &err);
     }
 }
 
@@ -330,6 +439,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 if MessageBoxW(hwnd, prompt, w!("截图历史"), MB_YESNO | MB_DEFBUTTON2) == IDYES
                 {
                     let result = if id == CLEAR {
+                        flush();
                         clear_in(&cell.borrow().dir)
                     } else {
                         let h = cell.borrow();
@@ -390,6 +500,7 @@ fn new_state(dir: PathBuf, cfg: &AppConfig) -> RefCell<History> {
 }
 
 pub(crate) fn show(owner: HWND, cfg: &AppConfig) -> Option<CapturedImage> {
+    flush();
     let data = template();
     let state = new_state(directory(), cfg);
     unsafe {
@@ -419,7 +530,7 @@ fn encrypted_history_roundtrip_and_retention() {
     };
     for i in 0..32 {
         img.bgra[0] = i;
-        store(&dir, &img).unwrap();
+        store(&dir, &img, "HGPrism_20261214_120000").unwrap();
     }
     let paths = entries(&dir).unwrap();
     assert_eq!(paths.len(), 30);
@@ -450,5 +561,39 @@ fn encrypted_history_roundtrip_and_retention() {
     clear_in(&dir).unwrap();
     assert!(entries(&dir).unwrap().is_empty());
     fs::remove_file(unrelated).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn queued_history_drains_and_retries_locked_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("prism-queue-{}", std::process::id()));
+    let writer = Writer::new(HWND::default(), dir.clone()).unwrap();
+    let image = Arc::new(CapturedImage {
+        width: 1,
+        height: 1,
+        origin_x: 0,
+        origin_y: 0,
+        bgra: vec![1, 2, 3, 255],
+    });
+    writer.pending.store(PENDING_BYTES, Ordering::Relaxed);
+    assert!(writer.push(image.clone()).is_err());
+    writer.pending.store(0, Ordering::Relaxed);
+    writer.push(image.clone()).unwrap();
+    writer.push(image.clone()).unwrap();
+    writer.finish();
+    let paths = entries(&dir).unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(load(&paths[0]).unwrap(), *image);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&paths[0])
+        .unwrap();
+    assert!(clear_disabled(&dir).is_err());
+    assert!(dir.join(".clear-pending").exists());
+    assert!(!paths[1].exists());
+    drop(lock);
+    clear_disabled(&dir).unwrap();
     fs::remove_dir(dir).unwrap();
 }

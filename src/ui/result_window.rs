@@ -791,7 +791,7 @@ fn show_result(
     image: Option<crate::types::CapturedImage>,
     auto_translate: bool,
     mut config: AppConfig,
-) {
+) -> HWND {
     // Existing pins retain a snapshot taken before the engine may have changed.
     if !owner_hwnd.is_invalid() {
         let index = unsafe { SendMessageW(owner_hwnd, crate::WM_GET_ENGINE, WPARAM(0), LPARAM(0)) };
@@ -825,7 +825,7 @@ fn show_result(
 
     let hwnd = match hwnd {
         Ok(h) if !h.is_invalid() => h,
-        _ => return,
+        _ => return HWND::default(),
     };
 
     // Scale initial window size for the monitor's DPI and re-center cleanly.
@@ -1141,6 +1141,7 @@ fn show_result(
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
     }
+    hwnd
 }
 
 unsafe extern "system" fn result_wnd_proc(
@@ -1252,6 +1253,23 @@ unsafe extern "system" fn result_wnd_proc(
         WM_COMMAND => {
             let ctrl_id = wparam.0 & 0xFFFF;
             let notify_code = (wparam.0 >> 16) & 0xFFFF;
+            if ctrl_id == IDC_OCR_EDIT
+                && notify_code == windows::Win32::UI::WindowsAndMessaging::EN_CHANGE as usize
+            {
+                let handles = cell.try_borrow_mut().ok().and_then(|mut st| {
+                    st.last_translated_source.take()?;
+                    st.latest_request_id.fetch_add(1, Ordering::AcqRel);
+                    st.last_target_lang = None;
+                    st.last_translation_failed = true;
+                    Some((st.trans_label, st.trans_edit))
+                });
+                if let Some((label, edit)) = handles {
+                    enable_copy_translation(hwnd, false);
+                    set_window_text_utf8(edit, "");
+                    set_window_text_utf8(label, "原文已更改，请重新翻译");
+                }
+                return LRESULT(0);
+            }
             if notify_code == CBN_SELCHANGE_CODE {
                 match ctrl_id {
                     IDC_COMBO_ENGINE => {
@@ -1532,6 +1550,41 @@ unsafe extern "system" fn result_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a native OCR result window"]
+    fn editing_source_invalidates_old_translation() {
+        unsafe {
+            use windows::Win32::UI::{Controls::EM_REPLACESEL, WindowsAndMessaging::DestroyWindow};
+            let hwnd = show_result(
+                HWND::default(),
+                "before".into(),
+                None,
+                false,
+                AppConfig::default(),
+            );
+            assert!(!hwnd.is_invalid());
+            let cell =
+                &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ResultWindowState>);
+            let (source, trans, request) = {
+                let mut st = cell.borrow_mut();
+                st.last_translated_source = Some("before".into());
+                (st.ocr_edit, st.trans_edit, st.latest_request_id.clone())
+            };
+            set_window_text_utf8(trans, "old translation");
+            let old = request.load(Ordering::Acquire);
+            SendMessageW(
+                source,
+                EM_REPLACESEL,
+                WPARAM(1),
+                LPARAM(w!("edited").as_ptr() as isize),
+            );
+            assert!(request.load(Ordering::Acquire) > old);
+            assert!(get_window_text_utf8(trans).is_empty());
+            assert!(cell.borrow().last_translation_failed);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 
     #[test]
     fn pending_pin_text_store_and_take_roundtrip() {

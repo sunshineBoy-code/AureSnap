@@ -483,6 +483,7 @@ struct ScrollController {
     bar_hwnd: HWND,
     border_hwnd: HWND,
     btn_pause_hwnd: HWND,
+    ui: BarScale,
     font_status: FontGuard,
     font_btn: FontGuard,
     stitcher: Option<ScrollStitcher>,
@@ -629,7 +630,6 @@ pub fn run_scroll_capture(
     });
 
     let border_rect = compute_border_window_rect(region);
-    let bar_rect = compute_control_bar_rect(region, virtual_screen, BAR_WIDTH, BAR_HEIGHT);
 
     // 1. Create the click-through outer border frame window.
     let border_hwnd = unsafe {
@@ -662,8 +662,12 @@ pub fn run_scroll_capture(
     }
 
     // 2. Create controller state and floating control bar window.
-    let font_status = create_ui_font(15, FW_SEMIBOLD.0 as i32);
-    let font_btn = create_ui_font(13, FW_NORMAL.0 as i32);
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(border_hwnd) };
+    let ui = BarScale::new(dpi, virtual_screen.width());
+    let bar_rect =
+        compute_control_bar_rect(region, virtual_screen, ui.px(BAR_WIDTH), ui.px(BAR_HEIGHT));
+    let font_status = create_ui_font(ui.px(15), FW_SEMIBOLD.0 as i32);
+    let font_btn = create_ui_font(ui.px(13), FW_NORMAL.0 as i32);
 
     let delay_ms = config.scroll_delay_ms.clamp(120, 1000);
     let max_frames = config
@@ -675,6 +679,7 @@ pub fn run_scroll_capture(
         bar_hwnd: HWND::default(),
         border_hwnd,
         btn_pause_hwnd: HWND::default(),
+        ui,
         font_status,
         font_btn,
         stitcher: Some(ScrollStitcher::new(ScrollStitcher::DEFAULT_MAX_HEIGHT)),
@@ -731,7 +736,7 @@ pub fn run_scroll_capture(
         preview::create(hinstance, bar_hwnd, region, bar_rect, virtual_screen, state_ptr)
     };
     let pointer_guard = pointer::Guard::start(region, bar_rect, bar_hwnd, hinstance);
-    let btn_pause_hwnd = create_bar_buttons(bar_hwnd, hinstance);
+    let btn_pause_hwnd = create_bar_buttons(bar_hwnd, hinstance, ui);
     unsafe {
         let pref = DWMWCP_ROUNDSMALL;
         let _ = DwmSetWindowAttribute(
@@ -869,7 +874,18 @@ fn create_ui_font(height_px: i32, weight: i32) -> FontGuard {
     FontGuard(font)
 }
 
-fn create_bar_buttons(bar_hwnd: HWND, hinstance: HINSTANCE) -> HWND {
+#[derive(Clone, Copy)]
+struct BarScale(i32);
+impl BarScale {
+    fn new(dpi: u32, width: i32) -> Self {
+        Self((dpi.max(96) as i32).min(((width - 16) * 96 / BAR_WIDTH).max(1)))
+    }
+    fn px(self, value: i32) -> i32 {
+        (value * self.0 + 48) / 96
+    }
+}
+
+fn create_bar_buttons(bar_hwnd: HWND, hinstance: HINSTANCE, ui: BarScale) -> HWND {
     let specs = [
         (IDC_BTN_PAUSE_RESUME, "自动 (空格)", 98),
         (IDC_DIRECTION, "向下", 66),
@@ -893,11 +909,13 @@ fn create_bar_buttons(bar_hwnd: HWND, hinstance: HINSTANCE) -> HWND {
                 Default::default(),
                 w!("BUTTON"),
                 PCWSTR(wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_OWNERDRAW as u32),
-                x,
-                y,
-                w_px,
-                h,
+                WS_CHILD
+                    | WS_VISIBLE
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_OWNERDRAW as u32),
+                ui.px(x),
+                ui.px(y),
+                ui.px(w_px),
+                ui.px(h),
                 bar_hwnd,
                 HMENU(id as usize as *mut c_void),
                 hinstance,
@@ -1449,11 +1467,12 @@ unsafe extern "system" fn bar_wnd_proc(
 }
 
 unsafe fn paint_control_bar(hwnd: HWND, hdc: HDC, cell: &RefCell<ScrollController>) {
-    let (status_text, dot_color, font_handle) = match cell.try_borrow() {
+    let (status_text, dot_color, font_handle, ui) = match cell.try_borrow() {
         Ok(st) => (
             st.status_text(),
             border_color_for_mode(st.mode),
             st.font_status.0,
+            st.ui,
         ),
         Err(_) => return,
     };
@@ -1488,7 +1507,7 @@ unsafe fn paint_control_bar(hwnd: HWND, hdc: HDC, cell: &RefCell<ScrollControlle
             dc: hdc,
             prev: SelectObject(hdc, HGDIOBJ(dot_brush.0 .0)),
         };
-        let _ = Ellipse(hdc, 14, 14, 24, 24);
+        let _ = Ellipse(hdc, ui.px(14), ui.px(14), ui.px(24), ui.px(24));
     }
 
     // Draw status text in top row.
@@ -1506,10 +1525,10 @@ unsafe fn paint_control_bar(hwnd: HWND, hdc: HDC, cell: &RefCell<ScrollControlle
 
     let mut wide: Vec<u16> = status_text.encode_utf16().collect();
     let mut text_rc = RECT {
-        left: 32,
-        top: 8,
-        right: rc.right - 12,
-        bottom: 31,
+        left: ui.px(32),
+        top: ui.px(8),
+        right: rc.right - ui.px(12),
+        bottom: ui.px(31),
     };
     let _ = DrawTextW(
         hdc,
@@ -1670,6 +1689,15 @@ mod tests {
         assert!(bottom_strip.intersect(&region).is_empty());
         assert!(left_strip.intersect(&region).is_empty());
         assert!(right_strip.intersect(&region).is_empty());
+    }
+
+    #[test]
+    fn bar_scales_without_exceeding_work_area() {
+        for dpi in [96, 120, 144, 168, 192, 240] {
+            let ui = BarScale::new(dpi, 2560);
+            assert_eq!(ui.px(BAR_HEIGHT), (BAR_HEIGHT * dpi as i32 + 48) / 96);
+            assert!(BarScale::new(dpi, 1024).px(BAR_WIDTH) <= 1008);
+        }
     }
 
     #[test]

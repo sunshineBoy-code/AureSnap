@@ -30,7 +30,8 @@ pub(super) fn monitor(region: RectI) -> Option<RectI> {
 }
 
 fn position(r: RectI, bar: RectI, screen: RectI) -> Option<RectI> {
-    let gap = 12;
+    let ui = BarScale((bar.width() * 96 + BAR_WIDTH / 2) / BAR_WIDTH);
+    let gap = ui.px(12);
     let bounds = RectI::new(
         screen.left + 6,
         screen.top + 6,
@@ -48,8 +49,8 @@ fn position(r: RectI, bar: RectI, screen: RectI) -> Option<RectI> {
             continue;
         }
         let space = space.intersect(&bounds);
-        let w = space.width().min(158);
-        if w < 72 {
+        let w = space.width().min(ui.px(158));
+        if w < ui.px(72) {
             continue;
         }
         let x = match side {
@@ -62,8 +63,8 @@ fn position(r: RectI, bar: RectI, screen: RectI) -> Option<RectI> {
             (space.top, space.bottom.min(bar.top - gap)),
             (space.top.max(bar.bottom + gap), space.bottom),
         ] {
-            let h = (bottom - top).min(480);
-            if h < 96 {
+            let h = (bottom - top).min(ui.px(480));
+            if h < ui.px(96) {
                 continue;
             }
             let y = r.top.clamp(top, bottom - h);
@@ -142,8 +143,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some(s) = &st.stitcher {
                     let (w, h) = s.dimensions();
                     if w > 0 && h > 0 {
-                        let scale = ((rect.right - 12) as f64 / w as f64)
-                            .min((rect.bottom - 34) as f64 / h as f64);
+                        let scale = ((rect.right - st.ui.px(12)) as f64 / w as f64)
+                            .min((rect.bottom - st.ui.px(34)) as f64 / h as f64);
                         let width = ((w as f64 * scale) as i32).max(1);
                         let height = ((h as f64 * scale) as i32).max(1);
                         let info = BITMAPINFO {
@@ -162,7 +163,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         StretchDIBits(
                             dc,
                             (rect.right - width) / 2,
-                            6,
+                            st.ui.px(6),
                             width,
                             height,
                             0,
@@ -179,7 +180,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let prev = SelectObject(dc, HGDIOBJ(st.font_btn.0 .0));
                 let _ = SetBkMode(dc, TRANSPARENT);
                 let _ = SetTextColor(dc, theme::color(theme::INK));
-                rect.top = rect.bottom - 26;
+                rect.top = rect.bottom - st.ui.px(26);
                 let mut label: Vec<_> = "双击复制".encode_utf16().collect();
                 DrawTextW(
                     dc,
