@@ -455,7 +455,7 @@ fn get_window_text_utf8(hwnd: HWND) -> String {
     }
 }
 
-fn create_ui_font(dpi: u32, height_96: i32, weight: i32) -> HFONT {
+pub(super) fn create_ui_font(dpi: u32, height_96: i32, weight: i32) -> HFONT {
     let scaled_h = -((height_96 * dpi.max(96) as i32 + 48) / 96);
     unsafe {
         CreateFontW(

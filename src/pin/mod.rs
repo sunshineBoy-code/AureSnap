@@ -954,7 +954,7 @@ fn pin_save_as(hwnd: HWND, cell: &RefCell<PinWindowState>) {
 
 fn pin_run_ocr(hwnd: HWND, cell: &RefCell<PinWindowState>, auto_translate: bool) {
     // Always extract owned data and drop the RefCell borrow before running OCR or opening UI windows.
-    let (img, owner_hwnd, cfg) = match cell.try_borrow() {
+    let (img, owner_hwnd) = match cell.try_borrow() {
         Ok(state) => (
             state.transformed_image(),
             if state.owner_hwnd.is_invalid() {
@@ -962,12 +962,15 @@ fn pin_run_ocr(hwnd: HWND, cell: &RefCell<PinWindowState>, auto_translate: bool)
             } else {
                 state.owner_hwnd
             },
-            state.config.clone(),
         ),
         Err(_) => return,
     };
-    let (text, auto_translate) = crate::ocr::display_result(crate::ocr::recognize_image(&img, &cfg.ocr_language), auto_translate);
-    crate::ui::result_window::show_ocr_result_window(owner_hwnd, text, auto_translate, cfg);
+    // A pin can outlive a settings change. Never reuse a disabled AI endpoint.
+    let Ok(current) = AppConfig::load() else {
+        crate::platform::tray::show_balloon_tip(owner_hwnd, "识别已取消", "无法读取最新服务设置");
+        return;
+    };
+    crate::ui::result_window::recognize_selection(owner_hwnd, img, auto_translate, current);
 }
 
 fn pin_close_all(cell: &RefCell<PinWindowState>) {
@@ -1130,15 +1133,22 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
         }
         IDM_PIN_TRANSLATE_SELECTED_TEXT => {
             if !selected_text.is_empty() {
-                let owner_and_cfg = cell.try_borrow().ok().map(|state| {
-                    let owner = if state.owner_hwnd.is_invalid() {
+                let owner = cell.try_borrow().ok().map(|state| {
+                    if state.owner_hwnd.is_invalid() {
                         hwnd
                     } else {
                         state.owner_hwnd
-                    };
-                    (owner, state.config.clone())
+                    }
                 });
-                if let Some((owner_hwnd, cfg)) = owner_and_cfg {
+                if let Some(owner_hwnd) = owner {
+                    let Ok(cfg) = AppConfig::load() else {
+                        crate::platform::tray::show_balloon_tip(
+                            owner_hwnd,
+                            "翻译已取消",
+                            "无法读取最新服务设置",
+                        );
+                        return;
+                    };
                     crate::ui::result_window::show_ocr_result_window(
                         owner_hwnd,
                         selected_text,

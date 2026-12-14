@@ -1,7 +1,7 @@
 //! Native settings dialog. Coordinates are dialog units so Windows scales the form.
 use crate::config::AppConfig;
 use crate::platform::tray;
-use crate::translate::{TARGET_LANGUAGES, TRANSLATE_ENGINES};
+use crate::translate::TARGET_LANGUAGES;
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
@@ -40,10 +40,77 @@ const STARTUP: i32 = 28;
 const RESET: i32 = 29;
 const HOTKEYS: i32 = 30;
 
+const OCR_URL: i32 = 31;
+const OCR_MODEL: i32 = 32;
+const OCR_KEY: i32 = 33;
+const OCR_SHOW: i32 = 34;
+const OCR_CLEAR: i32 = 35;
+const TRANS_URL: i32 = 36;
+const TRANS_MODEL: i32 = 37;
+const TRANS_KEY: i32 = 38;
+const TRANS_SHOW: i32 = 39;
+const TRANS_CLEAR: i32 = 40;
+const LOCAL: i32 = 41;
+const VISION: i32 = 42;
+const NETWORK: i32 = 43;
+const CUSTOM: i32 = 44;
+const NAV: i32 = 100;
+const PAGES: [&str; 8] = [
+    "通用",
+    "快捷键",
+    "截图与保存",
+    "标注工具",
+    "桌面贴图",
+    "文字识别",
+    "翻译服务",
+    "关于 HG Prism",
+];
+const EDIT_PAGES: [&[i32]; 8] = [
+    &[STARTUP, UPDATES],
+    &[HOTKEYS],
+    &[
+        AUTO, DIRECTORY, BROWSE, FORMAT, QUALITY, DELAY, FRAMES, INTERVAL,
+    ],
+    &[COLOR, STROKE, FONT, MOSAIC],
+    &[ZOOM, OPACITY],
+    &[
+        LOCAL, VISION, OCR, OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR,
+    ],
+    &[
+        TARGET,
+        NETWORK,
+        CUSTOM,
+        ENGINE,
+        TRANS_URL,
+        TRANS_MODEL,
+        TRANS_KEY,
+        TRANS_SHOW,
+        TRANS_CLEAR,
+    ],
+    &[],
+];
+const PAGE_MASK: isize = 7;
+const AI: isize = 8;
+const TRANSLATOR: isize = 16;
+const DIRTY: isize = 32;
+const READY: isize = 64;
+const BUILTINS: &[(&str, &str)] = &[
+    ("auto", "自动优选"),
+    ("google", "Google 翻译"),
+    ("youdao", "有道翻译"),
+    ("mymemory", "MyMemory"),
+    ("deepl", "DeepL API"),
+];
+
+mod paint;
+
 // Standard DLGTEMPLATE and DLGITEMTEMPLATE use WORD strings and DWORD alignment.
 fn template() -> Vec<u32> {
-    let style =
-        WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32;
+    let style = WS_POPUP.0
+        | WS_CLIPCHILDREN.0
+        | WS_CAPTION.0
+        | WS_SYSMENU.0
+        | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32;
     let mut words = vec![
         style as u16,
         (style >> 16) as u16,
@@ -52,20 +119,16 @@ fn template() -> Vec<u32> {
         0,
         0,
         0,
-        408,
-        300,
+        534,
+        354,
         0,
         0,
     ];
-    words.extend(
-        concat!(
-            "HG Prism   ·   设置中心    v",
-            env!("CARGO_PKG_VERSION"),
-            "\0"
-        )
-        .encode_utf16(),
-    );
-    words.push(9);
+    words.extend("HG Prism · 设置中心\0".encode_utf16());
+    let height = unsafe {
+        GetSystemMetrics(SM_CYSCREEN) * 96 / windows::Win32::UI::HiDpi::GetDpiForSystem() as i32
+    };
+    words.push(if height < 820 { 8 } else { 9 });
     words.extend("Microsoft YaHei UI\0".encode_utf16());
     let mut add = |id: i32, class: u16, flags: i32, rect: [u16; 4], title: &str| {
         if words.len() % 2 != 0 {
@@ -74,12 +137,7 @@ fn template() -> Vec<u32> {
         words[4] += 1;
         let style =
             WS_CHILD.0 | WS_VISIBLE.0 | flags as u32 | if id > 0 { WS_TABSTOP.0 } else { 0 };
-        let edge = if class == 0x81 {
-            WS_EX_CLIENTEDGE.0 as u16
-        } else {
-            0
-        };
-        words.extend([style as u16, (style >> 16) as u16, edge, 0]);
+        words.extend([style as u16, (style >> 16) as u16, 0, 0]);
         words.extend(rect);
         words.extend([id as u16, 0xffff, class]);
         words.extend(title.encode_utf16());
@@ -87,82 +145,81 @@ fn template() -> Vec<u32> {
     };
     const BUTTON: u16 = 0x80;
     const EDIT: u16 = 0x81;
-    const LABEL: u16 = 0x82;
-    const COMBO: u16 = 0x85;
-    add(-1, BUTTON, BS_GROUPBOX, [10, 6, 388, 73], " 截图与保存 ");
-    add(
-        AUTO,
-        BUTTON,
-        BS_AUTOCHECKBOX,
-        [20, 19, 192, 14],
-        "复制或贴出截图时自动保存（含长截图）",
-    );
-    add(-1, LABEL, 0, [226, 21, 50, 12], "截图延迟");
-    add(DELAY, COMBO, CBS_DROPDOWNLIST, [278, 18, 108, 100], "");
-    add(DIRECTORY, EDIT, ES_AUTOHSCROLL, [20, 37, 305, 16], "");
-    add(BROWSE, BUTTON, 0, [330, 36, 56, 18], "选择目录…");
-    add(-1, LABEL, 0, [20, 60, 48, 12], "保存格式");
-    add(FORMAT, COMBO, CBS_DROPDOWNLIST, [72, 57, 91, 80], "");
-    add(-1, LABEL, 0, [226, 60, 102, 12], "JPEG 质量（1–100）");
-    add(QUALITY, EDIT, ES_AUTOHSCROLL, [330, 57, 56, 16], "");
-    add(-1, BUTTON, BS_GROUPBOX, [10, 84, 190, 98], " 标注 ");
-    add(
-        -1,
-        BUTTON,
-        BS_GROUPBOX,
-        [208, 84, 190, 98],
-        " 贴图与滚动截图 ",
-    );
-    for (id, x, y, label) in [
-        (COLOR, 20, 97, "颜色（#RRGGBB）"),
-        (STROKE, 20, 117, "线宽（1–24）"),
-        (FONT, 20, 137, "字号（10–96）"),
-        (MOSAIC, 20, 157, "马赛克块大小"),
-        (ZOOM, 218, 97, "缩放步长（%）"),
-        (OPACITY, 218, 117, "透明度步长（%）"),
-        (FRAMES, 218, 137, "最大帧数（2–200）"),
-        (INTERVAL, 218, 157, "滚动间隔（毫秒）"),
+    for (i, name) in PAGES.iter().enumerate() {
+        add(
+            NAV + i as i32,
+            BUTTON,
+            BS_OWNERDRAW,
+            [6, 48 + i as u16 * 27, 112, 24],
+            name,
+        );
+    }
+    for (id, y, label) in [
+        (STARTUP, 62, "开机自动启动"),
+        (UPDATES, 95, "启动时检查更新"),
+        (AUTO, 63, "复制或贴出截图时自动保存（含长截图）"),
     ] {
-        add(-1, LABEL, 0, [x, y + 3, 94, 12], label);
-        add(id, EDIT, ES_AUTOHSCROLL, [x + 96, y, 72, 16], "");
+        add(id, BUTTON, BS_AUTOCHECKBOX, [155, y, 315, 16], label);
     }
     add(
-        -1,
+        HOTKEYS,
         BUTTON,
-        BS_GROUPBOX,
-        [10, 187, 388, 50],
-        " 文字识别与翻译 ",
+        BS_OWNERDRAW,
+        [155, 243, 122, 21],
+        "保存并设置快捷键…",
     );
+    add(DIRECTORY, EDIT, ES_AUTOHSCROLL, [156, 87, 275, 14], "");
+    add(BROWSE, BUTTON, BS_OWNERDRAW, [441, 84, 59, 20], "浏览…");
+    for (id, y) in [(FORMAT, 115), (DELAY, 174), (TARGET, 54), (ENGINE, 128)] {
+        add(id, BUTTON, BS_OWNERDRAW, [359, y - 1, 141, 19], "");
+    }
+    for (id, y) in [
+        (QUALITY, 146),
+        (FRAMES, 227),
+        (INTERVAL, 259),
+        (COLOR, 61),
+        (STROKE, 94),
+        (FONT, 127),
+        (MOSAIC, 160),
+        (ZOOM, 61),
+        (OPACITY, 94),
+        (OCR, 130),
+    ] {
+        add(id, EDIT, ES_AUTOHSCROLL, [363, y, 133, 14], "");
+    }
     for (id, x, label) in [
-        (OCR, 20, "识别语言（auto 或语言代码）"),
-        (ENGINE, 150, "翻译引擎"),
-        (TARGET, 280, "目标语言"),
+        (LOCAL, 359, "本地识别"),
+        (VISION, 430, "自定义"),
+        (NETWORK, 359, "内置联网"),
+        (CUSTOM, 430, "自定义"),
     ] {
-        add(-1, LABEL, 0, [x, 199, 128, 12], label);
-        if id == OCR {
-            add(id, EDIT, ES_AUTOHSCROLL, [x, 214, 116, 16], "");
-        } else {
-            add(id, COMBO, CBS_DROPDOWNLIST, [x, 214, 106, 120], "");
-        }
+        add(id, BUTTON, BS_OWNERDRAW, [x, 86, 70, 20], label);
+    }
+    for (url, model, key, show, clear) in [
+        (OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR),
+        (TRANS_URL, TRANS_MODEL, TRANS_KEY, TRANS_SHOW, TRANS_CLEAR),
+    ] {
+        add(url, EDIT, ES_AUTOHSCROLL, [223, 157, 273, 14], "");
+        add(model, EDIT, ES_AUTOHSCROLL, [223, 188, 273, 14], "");
+        add(
+            key,
+            EDIT,
+            ES_AUTOHSCROLL | ES_PASSWORD,
+            [223, 219, 183, 14],
+            "",
+        );
+        add(show, BUTTON, BS_OWNERDRAW, [414, 216, 41, 20], "查看");
+        add(clear, BUTTON, BS_OWNERDRAW, [459, 216, 41, 20], "清除");
     }
     add(
-        STARTUP,
+        RESET,
         BUTTON,
-        BS_AUTOCHECKBOX,
-        [15, 244, 108, 15],
-        "开机自动启动",
+        BS_OWNERDRAW,
+        [142, 324, 82, 20],
+        "恢复本页默认",
     );
-    add(
-        UPDATES,
-        BUTTON,
-        BS_AUTOCHECKBOX,
-        [148, 244, 140, 15],
-        "启动时检查更新",
-    );
-    add(RESET, BUTTON, 0, [10, 271, 73, 19], "恢复默认");
-    add(HOTKEYS, BUTTON, 0, [90, 271, 120, 19], "保存并设置快捷键…");
-    add(1, BUTTON, BS_DEFPUSHBUTTON, [262, 271, 65, 19], "保存");
-    add(2, BUTTON, 0, [333, 271, 65, 19], "取消");
+    add(2, BUTTON, BS_OWNERDRAW, [402, 324, 52, 20], "取消");
+    add(1, BUTTON, BS_OWNERDRAW, [461, 324, 55, 20], "保存");
     words
         .chunks(2)
         .map(|pair| u32::from(pair[0]) | (u32::from(*pair.get(1).unwrap_or(&0)) << 16))
@@ -185,26 +242,59 @@ fn checked(hwnd: HWND, id: i32) -> bool {
     unsafe { SendDlgItemMessageW(hwnd, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1 }
 }
 fn populate(hwnd: HWND, c: &AppConfig, startup: bool) {
+    populate_page(hwnd, c, startup, None);
+}
+
+fn populate_page(hwnd: HWND, c: &AppConfig, startup: bool, page: Option<usize>) {
+    let include = |id| page.is_none_or(|p| EDIT_PAGES[p].contains(&id));
+    let custom = c.translate_engine == "openai"
+        || (c.translate_engine == "auto" && !c.translate_api_url.is_empty());
+    let mut flags = state(hwnd);
+    if include(OCR) {
+        flags = (flags & !AI) | if c.ai_ocr { AI } else { 0 };
+    }
+    if include(ENGINE) {
+        flags = (flags & !TRANSLATOR) | if custom { TRANSLATOR } else { 0 };
+    }
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, flags);
+    }
+    macro_rules! field {
+        ($id:expr,$value:expr) => {
+            if include($id) {
+                set(hwnd, $id, $value);
+            }
+        };
+    }
+    field!(OCR_URL, &c.ocr_api_url);
+    field!(OCR_MODEL, &c.ocr_model);
+    field!(OCR_KEY, &c.ocr_api_key);
+    field!(TRANS_URL, &c.translate_api_url);
+    field!(TRANS_MODEL, &c.translate_model);
+    field!(TRANS_KEY, &c.translate_api_key);
     for (id, value) in [
         (AUTO, c.auto_save),
         (UPDATES, c.auto_check_updates),
         (STARTUP, startup),
     ] {
+        if !include(id) {
+            continue;
+        }
         unsafe {
             SendDlgItemMessageW(hwnd, id, BM_SETCHECK, WPARAM(value as usize), LPARAM(0));
         }
     }
-    set(hwnd, DIRECTORY, &c.save_directory);
-    set(hwnd, QUALITY, c.jpeg_quality);
-    set(hwnd, COLOR, &c.default_color);
-    set(hwnd, STROKE, c.default_stroke_width);
-    set(hwnd, FONT, c.default_font_size);
-    set(hwnd, MOSAIC, c.mosaic_block_size);
-    set(hwnd, ZOOM, c.pin_zoom_step * 100.0);
-    set(hwnd, OPACITY, c.pin_opacity_step * 100.0);
-    set(hwnd, FRAMES, c.scroll_max_frames);
-    set(hwnd, INTERVAL, c.scroll_delay_ms);
-    set(hwnd, OCR, &c.ocr_language);
+    field!(DIRECTORY, &c.save_directory);
+    field!(QUALITY, c.jpeg_quality);
+    field!(COLOR, &c.default_color);
+    field!(STROKE, c.default_stroke_width);
+    field!(FONT, c.default_font_size);
+    field!(MOSAIC, c.mosaic_block_size);
+    field!(ZOOM, c.pin_zoom_step * 100.0);
+    field!(OPACITY, c.pin_opacity_step * 100.0);
+    field!(FRAMES, c.scroll_max_frames);
+    field!(INTERVAL, c.scroll_delay_ms);
+    field!(OCR, &c.ocr_language);
     let delay = c.capture_delay_secs.to_string();
     let format = if c.default_save_format.eq_ignore_ascii_case("jpeg") {
         "jpg"
@@ -214,54 +304,78 @@ fn populate(hwnd: HWND, c: &AppConfig, startup: bool) {
     for (id, values, current) in [
         (DELAY, DELAYS, delay.as_str()),
         (FORMAT, FORMATS, format),
-        (ENGINE, TRANSLATE_ENGINES, c.translate_engine.as_str()),
+        (ENGINE, BUILTINS, c.translate_engine.as_str()),
         (TARGET, TARGET_LANGUAGES, c.translate_target_lang.as_str()),
     ] {
-        unsafe {
-            SendDlgItemMessageW(hwnd, id, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-            for (_, label) in values {
-                let wide = HSTRING::from(*label);
-                SendDlgItemMessageW(
-                    hwnd,
-                    id,
-                    CB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(wide.as_ptr() as isize),
-                );
-            }
-            let index = if id == TARGET
-                && !values
-                    .iter()
-                    .any(|(code, _)| code.eq_ignore_ascii_case(current))
-            {
-                // Preserve custom target codes from older or hand-edited configurations.
-                let wide = HSTRING::from(current);
-                SendDlgItemMessageW(
-                    hwnd,
-                    id,
-                    CB_ADDSTRING,
-                    WPARAM(0),
-                    LPARAM(wide.as_ptr() as isize),
-                );
-                values.len()
-            } else {
-                super::result_window::find_option_index(values, current)
-            };
-            SendDlgItemMessageW(hwnd, id, CB_SETCURSEL, WPARAM(index), LPARAM(0));
+        if include(id) {
+            let index = values
+                .iter()
+                .position(|(key, _)| key.eq_ignore_ascii_case(current));
+            let index = index.unwrap_or(if id == TARGET { values.len() } else { 0 });
+            select(hwnd, id, index, values.get(index).map_or(current, |v| v.1));
+        }
+    }
+}
+
+fn select(hwnd: HWND, id: i32, index: usize, label: &str) {
+    unsafe {
+        if let Ok(button) = GetDlgItem(hwnd, id) {
+            SetWindowLongPtrW(button, GWLP_USERDATA, index as isize);
+            set(hwnd, id, label);
         }
     }
 }
 
 fn selected(hwnd: HWND, id: i32, options: &[(&str, &str)]) -> String {
-    let index = unsafe { SendDlgItemMessageW(hwnd, id, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-    if id == TARGET && index == options.len() as isize {
-        return text(hwnd, id);
-    }
+    let index = unsafe {
+        GetDlgItem(hwnd, id)
+            .map(|h| GetWindowLongPtrW(h, GWLP_USERDATA))
+            .unwrap_or(0)
+    };
     options
         .get(index as usize)
-        .unwrap_or(&options[0])
-        .0
-        .to_string()
+        .map(|item| item.0.to_string())
+        .unwrap_or_else(|| text(hwnd, id))
+}
+
+unsafe fn pick(hwnd: HWND, id: i32) {
+    let options = match id {
+        FORMAT => FORMATS,
+        DELAY => DELAYS,
+        ENGINE => BUILTINS,
+        _ => TARGET_LANGUAGES,
+    };
+    let Ok(button) = GetDlgItem(hwnd, id) else {
+        return;
+    };
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    if GetWindowRect(button, &mut rect).is_err() {
+        return;
+    }
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let active = GetWindowLongPtrW(button, GWLP_USERDATA) as usize;
+    for (i, (_, label)) in options.iter().enumerate() {
+        let flags = if active == i { MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(*label));
+    }
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTALIGN,
+        rect.right,
+        rect.bottom,
+        0,
+        hwnd,
+        None,
+    )
+    .0;
+    let _ = DestroyMenu(menu);
+    if cmd > 0 {
+        let i = cmd as usize - 1;
+        if i != active {
+            select(hwnd, id, i, options[i].1);
+            dirty(hwnd);
+        }
+    }
 }
 
 fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
@@ -300,7 +414,33 @@ fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
     if c.ocr_language.is_empty() {
         c.ocr_language = "auto".into();
     }
-    c.translate_engine = selected(hwnd, ENGINE, TRANSLATE_ENGINES);
+    c.ai_ocr = state(hwnd) & AI != 0;
+    c.ocr_api_url = text(hwnd, OCR_URL);
+    c.ocr_model = text(hwnd, OCR_MODEL);
+    c.ocr_api_key = text(hwnd, OCR_KEY);
+    c.translate_api_url = text(hwnd, TRANS_URL);
+    c.translate_model = text(hwnd, TRANS_MODEL);
+    c.translate_api_key = text(hwnd, TRANS_KEY);
+    if c.ai_ocr {
+        crate::translate::validate_ai(&c.ocr_api_url, &c.ocr_model, &c.ocr_api_key)
+            .map_err(|e| format!("文字识别：{e}"))?;
+    }
+    c.translate_engine = if state(hwnd) & TRANSLATOR != 0 {
+        crate::translate::validate_ai(
+            &c.translate_api_url,
+            &c.translate_model,
+            &c.translate_api_key,
+        )
+        .map_err(|e| format!("翻译服务：{e}"))?;
+        "openai".into()
+    } else {
+        let engine = selected(hwnd, ENGINE, BUILTINS);
+        if engine == "auto" && !c.translate_api_url.is_empty() {
+            "builtin".into()
+        } else {
+            engine
+        }
+    };
     c.translate_target_lang = selected(hwnd, TARGET, TARGET_LANGUAGES);
     Ok(c)
 }
@@ -329,6 +469,75 @@ fn warning(hwnd: HWND, message: &str) {
     }
 }
 
+fn state(hwnd: HWND) -> isize {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+}
+
+fn visible(id: i32, flags: isize) -> bool {
+    match id {
+        OCR => flags & AI == 0,
+        ENGINE => flags & TRANSLATOR == 0,
+        OCR_URL..=OCR_CLEAR => flags & AI != 0,
+        TRANS_URL..=TRANS_CLEAR => flags & TRANSLATOR != 0,
+        _ => true,
+    }
+}
+
+fn show_page(hwnd: HWND, flags: isize) {
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, flags | READY);
+        let page = (flags & PAGE_MASK) as usize;
+        for (i, ids) in EDIT_PAGES.iter().enumerate() {
+            for &id in *ids {
+                if let Ok(child) = GetDlgItem(hwnd, id) {
+                    let show = page == i && visible(id, flags);
+                    let _ = ShowWindow(child, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                    if !show && matches!(id, OCR_KEY | TRANS_KEY) {
+                        mask(hwnd, id, true);
+                    }
+                }
+            }
+        }
+        if let Ok(reset) = GetDlgItem(hwnd, RESET) {
+            let _ = ShowWindow(
+                reset,
+                if matches!(page, 1 | 7) {
+                    SW_HIDE
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
+        }
+        use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_INVALIDATE};
+        let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+}
+fn mask(hwnd: HWND, id: i32, hidden: bool) {
+    unsafe {
+        SendDlgItemMessageW(
+            hwnd,
+            id,
+            windows::Win32::UI::Controls::EM_SETPASSWORDCHAR,
+            WPARAM(if hidden { 0x25cf } else { 0 }),
+            LPARAM(0),
+        );
+        set(hwnd, id + 1, if hidden { "查看" } else { "隐藏" });
+        for key in [id, id + 1] {
+            if let Ok(child) = GetDlgItem(hwnd, key) {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(child, None, true);
+            }
+        }
+    }
+}
+fn dirty(hwnd: HWND) {
+    let flags = state(hwnd);
+    if flags & READY != 0 && flags & DIRTY == 0 {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, flags | DIRTY);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+        }
+    }
+}
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     match msg {
         WM_INITDIALOG => {
@@ -337,11 +546,58 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 &*(lp.0 as *const AppConfig),
                 tray::is_autostart_enabled(),
             );
+            show_page(hwnd, state(hwnd));
+        }
+        WM_PAINT => return paint::window(hwnd),
+        WM_ERASEBKGND => return 1,
+        WM_DRAWITEM => return paint::button(hwnd, lp),
+        WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            return paint::control(wp, msg == WM_CTLCOLOREDIT);
         }
         WM_COMMAND => {
             let id = (wp.0 & 0xffff) as i32;
             match id {
-                RESET => populate(hwnd, &AppConfig::default(), false),
+                100..=107 => show_page(hwnd, (state(hwnd) & !PAGE_MASK) | (id - NAV) as isize),
+                LOCAL | VISION | NETWORK | CUSTOM => {
+                    let bit = if id == LOCAL || id == VISION {
+                        AI
+                    } else {
+                        TRANSLATOR
+                    };
+                    let flags = if id == LOCAL || id == NETWORK {
+                        state(hwnd) & !bit
+                    } else {
+                        state(hwnd) | bit
+                    };
+                    show_page(hwnd, flags | DIRTY);
+                }
+                OCR_SHOW | TRANS_SHOW => {
+                    let shown = SendDlgItemMessageW(
+                        hwnd,
+                        id - 1,
+                        windows::Win32::UI::Controls::EM_GETPASSWORDCHAR,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .0 == 0;
+                    mask(hwnd, id - 1, shown);
+                }
+                OCR_CLEAR | TRANS_CLEAR => {
+                    set(hwnd, id - 2, "");
+                    mask(hwnd, id - 2, true);
+                }
+                RESET => {
+                    populate_page(
+                        hwnd,
+                        &AppConfig::default(),
+                        false,
+                        Some((state(hwnd) & PAGE_MASK) as usize),
+                    );
+                    show_page(hwnd, state(hwnd) | DIRTY);
+                }
+                FORMAT | DELAY | ENGINE | TARGET => pick(hwnd, id),
+                AUTO | UPDATES | STARTUP => dirty(hwnd),
+                _ if (wp.0 >> 16) as u32 == EN_CHANGE => dirty(hwnd),
                 BROWSE => {
                     if let Err(err) = choose_directory(hwnd) {
                         if err.code() != windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
@@ -434,6 +690,19 @@ mod tests {
             )
             .unwrap()
         };
+        assert_eq!(read_form(hwnd, cfg.clone()).unwrap(), cfg);
+        let click = |id: i32| unsafe {
+            SendMessageW(hwnd, WM_COMMAND, WPARAM(id as usize), LPARAM(0));
+        };
+        click(NAV + 5);
+        click(VISION);
+        assert!(read_form(hwnd, cfg.clone()).is_err());
+        set(hwnd, OCR_URL, "https://example.org/v1");
+        set(hwnd, OCR_KEY, "test-key");
+        assert!(read_form(hwnd, cfg.clone()).unwrap().ai_ocr);
+        click(OCR_CLEAR);
+        assert!(text(hwnd, OCR_KEY).is_empty());
+        click(RESET);
         assert_eq!(read_form(hwnd, cfg.clone()).unwrap(), cfg);
         let custom = AppConfig {
             translate_target_lang: "fr".into(),
