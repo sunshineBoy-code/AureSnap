@@ -27,6 +27,8 @@ pub struct AppConfig {
     pub undo_hotkey: String,
     pub redo_hotkey: String,
     pub auto_save: bool,
+    pub capture_history: bool,
+    pub restore_pins: bool,
     pub save_directory: String,
     pub capture_delay_secs: u32,
     pub default_save_format: String,
@@ -71,6 +73,8 @@ impl Default for AppConfig {
             undo_hotkey: "Ctrl+Z".to_string(),
             redo_hotkey: "Ctrl+Y".to_string(),
             auto_save: false,
+            capture_history: false,
+            restore_pins: false,
             save_directory: String::new(),
             capture_delay_secs: 0,
             default_save_format: "png".to_string(),
@@ -109,7 +113,7 @@ pub fn config_path() -> PathBuf {
     base.join("jietu").join("config.toml")
 }
 
-mod secrets;
+pub(crate) mod secrets;
 
 impl AppConfig {
     fn keys_mut(&mut self) -> [&mut String; 3] {

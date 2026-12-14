@@ -85,11 +85,11 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     let delta = (event.mouseData >> 16) as i16 as i32;
                     let step = step_size(s.region.height()).min(WHEEL_DELTA as i32);
                     if delta.abs() <= step {
-                        let _ = PostMessageW(s.hwnd, STEP, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(s.hwnd, STEP, WPARAM((delta > 0) as usize), LPARAM(0));
                     } else if PostMessageW(
                         s.hwnd,
                         STEP,
-                        WPARAM(0),
+                        WPARAM((delta > 0) as usize),
                         LPARAM((delta.signum() * step) as isize),
                     )
                     .is_ok()

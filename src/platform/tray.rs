@@ -62,6 +62,7 @@ pub const IDM_AUTOSTART: u32 = 1007;
 pub const IDM_RELOAD_CONFIG: u32 = 1008;
 pub const IDM_SCROLL_CAPTURE: u32 = 1009;
 pub const IDM_CHECK_UPDATE: u32 = 1010;
+pub const IDM_HISTORY: u32 = 1013;
 pub const IDM_SETTINGS: u32 = 1012;
 pub const IDM_HOTKEY_SETTINGS: u32 = 1011;
 
@@ -219,6 +220,7 @@ pub fn show_tray_context_menu_with_config(
             IDM_SCROLL_CAPTURE as usize,
             PCWSTR(scroll_label.as_ptr()),
         );
+        let _ = AppendMenuW(hmenu, MF_STRING, IDM_HISTORY as usize, w!("截图历史…"));
         let _ = AppendMenuW(
             hmenu,
             MF_STRING,
@@ -794,7 +796,7 @@ pub fn unregister_app_hotkeys(hwnd: HWND) {
     }
 }
 
-fn default_save_stem() -> String {
+pub(crate) fn default_save_stem() -> String {
     let mut st = SYSTEMTIME::default();
     unsafe {
         GetLocalTime(&mut st);
@@ -891,17 +893,83 @@ fn show_save_image_dialog(owner: HWND, default_format: &str) -> Result<Option<Pa
     Ok(Some(PathBuf::from(path_str)))
 }
 
-pub fn save_with_retry(owner: HWND, img: &CapturedImage, format: &str, quality: u8) {
+const SEGMENT_ROWS: u32 = 8192;
+
+fn save_parts(img: &CapturedImage, path: &Path, quality: u8) -> Result<u32, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let stem = path.file_stem().ok_or("无效的文件名")?;
+    let count = img.height.div_ceil(SEGMENT_ROWS);
+    let mut paths = Vec::new();
+    for i in 1..=count {
+        let mut name = stem.to_os_string();
+        name.push(format!("_{i:03}.{ext}"));
+        let part = path.with_file_name(name);
+        if part.try_exists().map_err(|e| e.to_string())? {
+            return Err(format!("分段文件已存在，请更换名称：{}", part.display()));
+        }
+        paths.push(part);
+    }
+    for (i, part) in paths.iter().enumerate() {
+        let start = i as u32 * SEGMENT_ROWS;
+        let slice = img
+            .crop(crate::types::RectI::new(
+                0,
+                start as i32,
+                img.width as i32,
+                (start + SEGMENT_ROWS).min(img.height) as i32,
+            ))
+            .ok_or("图片分段失败")?;
+        let bytes = if is_jpeg_ext(ext) {
+            slice.encode_jpeg(quality)?
+        } else if ext.eq_ignore_ascii_case("png") {
+            slice.encode_png()?
+        } else {
+            return Err("仅支持 PNG、JPG、JPEG 格式".into());
+        };
+        super::write_atomic(part, &bytes, false)
+            .map_err(|e| format!("已保存 {i} 段，写入 {} 失败：{e}", part.display()))?;
+    }
+    Ok(count)
+}
+
+pub fn save_with_retry(owner: HWND, img: &CapturedImage, format: &str, quality: u8) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, IDRETRY, MB_ICONWARNING, MB_RETRYCANCEL,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDCANCEL, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL,
+    };
+    let split = if img.height > SEGMENT_ROWS {
+        let prompt=windows::core::HSTRING::from(format!("图片高 {} 像素，是否分为 {} 张保存？\n是：每段最多 8192 行，文件名依次添加 _001、_002…\n否：保存单张完整图片",img.height,img.height.div_ceil(SEGMENT_ROWS)));
+        match unsafe {
+            MessageBoxW(
+                owner,
+                &prompt,
+                w!("超长图片保存"),
+                MB_YESNOCANCEL | MB_ICONQUESTION,
+            )
+        } {
+            IDCANCEL => return false,
+            IDYES => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
     loop {
         let error = match show_save_image_dialog(owner, format) {
-            Ok(Some(path)) => match save_image_to_file(img, &path, quality) {
-                Ok(()) => return,
+            Ok(Some(path)) if split => match save_parts(img, &path, quality) {
+                Ok(n) => {
+                    show_balloon_tip(owner, "分段保存完成", &format!("已保存 {n} 张图片"));
+                    return true;
+                }
                 Err(err) => err,
             },
-            Ok(None) => return,
+            Ok(Some(path)) => match save_image_to_file(img, &path, quality) {
+                Ok(()) => return true,
+                Err(err) => err,
+            },
+            Ok(None) => return false,
             Err(err) => err,
         };
         let message = windows::core::HSTRING::from(format!(
@@ -911,7 +979,7 @@ pub fn save_with_retry(owner: HWND, img: &CapturedImage, format: &str, quality: 
             MessageBoxW(owner, &message, w!("保存失败"), MB_RETRYCANCEL | MB_ICONWARNING)
         };
         if choice != IDRETRY {
-            return;
+            return false;
         }
     }
 }
@@ -1148,6 +1216,34 @@ mod tests {
         let stem = default_save_stem();
         assert!(stem.starts_with("HGPrism_"));
         assert!(Path::new(&stem).extension().is_none());
+    }
+
+    #[test]
+    fn segments_roundtrip_without_overwrite() {
+        let dir = std::env::temp_dir().join(format!("prism-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("长图.png");
+        let img = CapturedImage {
+            origin_x: 0,
+            origin_y: 0,
+            width: 2,
+            height: 8195,
+            bgra: (0..8195 * 8).map(|n| (n % 251) as u8).collect(),
+        };
+        assert_eq!(save_parts(&img, &path, 95).unwrap(), 2);
+        assert!(save_parts(&img, &path, 95).is_err());
+        let mut pixels = Vec::new();
+        for i in 1..=2 {
+            let p = dir.join(format!("长图_{i:03}.png"));
+            pixels.extend(
+                CapturedImage::decode_png(&std::fs::read(&p).unwrap())
+                    .unwrap()
+                    .bgra,
+            );
+            std::fs::remove_file(p).unwrap();
+        }
+        assert_eq!(pixels, img.bgra);
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

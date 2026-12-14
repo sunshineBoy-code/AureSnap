@@ -60,6 +60,8 @@ const PROVIDER_OCR: i32 = 47;
 const PROVIDER_TRANS: i32 = 48;
 const MODELS_OCR: i32 = 49;
 const MODELS_TRANS: i32 = 50;
+const HISTORY: i32 = 51;
+const RESTORE: i32 = 52;
 const NAV: i32 = 100;
 const PAGES: [&str; 8] = [
     "通用",
@@ -72,7 +74,7 @@ const PAGES: [&str; 8] = [
     "关于 HG Prism",
 ];
 const EDIT_PAGES: [&[i32]; 8] = [
-    &[STARTUP, UPDATES],
+    &[STARTUP, UPDATES, HISTORY, RESTORE],
     &[HOTKEYS],
     &[
         AUTO, DIRECTORY, BROWSE, FORMAT, QUALITY, DELAY, FRAMES, INTERVAL,
@@ -190,6 +192,8 @@ fn template() -> Vec<u32> {
         for (id, y, label) in [
             (STARTUP, 62, "开机自动启动"),
             (UPDATES, 95, "启动时检查更新"),
+            (HISTORY, 156, "记录截图历史（最近 30 张）"),
+            (RESTORE, 190, "下次启动时恢复退出前的贴图"),
             (AUTO, 63, "复制或贴出截图时自动保存（含长截图）"),
         ] {
             add(id, BUTTON, BS_OWNERDRAW, [155, y, 345, 16], label);
@@ -323,6 +327,8 @@ fn populate_page(hwnd: HWND, c: &AppConfig, startup: bool, page: Option<usize>) 
     field!(TRANS_KEY, &c.translate_api_key);
     for (id, value) in [
         (AUTO, c.auto_save),
+        (HISTORY, c.capture_history),
+        (RESTORE, c.restore_pins),
         (UPDATES, c.auto_check_updates),
         (STARTUP, startup),
     ] {
@@ -493,6 +499,8 @@ fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
                 })?
         };
     }
+    c.capture_history = checked(hwnd, HISTORY);
+    c.restore_pins = checked(hwnd, RESTORE);
     c.auto_save = checked(hwnd, AUTO);
     c.save_directory = text(hwnd, DIRECTORY);
     let dir = std::path::Path::new(&c.save_directory);
@@ -728,7 +736,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     show_page(hwnd, state(hwnd) | DIRTY);
                 }
                 FORMAT | DELAY | ENGINE | TARGET => pick(hwnd, id),
-                AUTO | UPDATES | STARTUP => {
+                AUTO | UPDATES | STARTUP | HISTORY | RESTORE => {
                     set_checked(hwnd, id, !checked(hwnd, id));
                     dirty(hwnd);
                 }
@@ -741,9 +749,26 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     }
                 }
                 1 | HOTKEYS => {
-                    let result = AppConfig::load()
-                        .and_then(|cfg| read_form(hwnd, cfg))
-                        .and_then(|cfg| cfg.save());
+                    let result = AppConfig::load().and_then(|cfg| {
+                        let was_recording = cfg.capture_history;
+                        let next = read_form(hwnd, cfg)?;
+                        if was_recording
+                            && !next.capture_history
+                            && MessageBoxW(
+                                hwnd,
+                                w!("关闭截图历史将清空已记录的截图，是否继续？"),
+                                w!("确认清空历史"),
+                                MB_YESNO | MB_DEFBUTTON2,
+                            ) != IDYES
+                        {
+                            return Ok(false);
+                        }
+                        next.save()?;
+                        Ok(true)
+                    });
+                    if matches!(result, Ok(false)) {
+                        return 1;
+                    }
                     if let Err(err) = result {
                         warning(hwnd, &err);
                         return 1;
@@ -828,7 +853,7 @@ mod tests {
             SendMessageW(hwnd, WM_COMMAND, WPARAM(id as usize), LPARAM(0));
         };
         assert_eq!(state(hwnd) & DIRTY, 0);
-        for id in [STARTUP, UPDATES, AUTO] {
+        for id in [STARTUP, UPDATES, AUTO, HISTORY, RESTORE] {
             let initial = checked(hwnd, id);
             click(id);
             assert_ne!(checked(hwnd, id), initial);

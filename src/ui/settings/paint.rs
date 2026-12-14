@@ -189,7 +189,7 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
         false,
     );
     let subtitle = [
-        "管理开机启动和版本更新",
+        "管理启动、更新与本地记录",
         "查看和修改全局及选区快捷键",
         "设置保存位置、图片格式和滚动截图参数",
         "设置画笔、文字和马赛克的默认样式",
@@ -204,7 +204,13 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
         0 => {
             c.card(43, 83);
             c.fill(c.rect(155, 86, 344, 1), LINE);
-            c.note(135, "开机启动和更新设置将在保存后生效。");
+            c.card(137, 85);
+            c.fill(c.rect(155, 179, 344, 1), LINE);
+            c.note(
+                230,
+                "本地记录按 Windows 用户加密保存。关闭对应开关并保存会清除记录。",
+            );
+            c.note(248, "托盘菜单可查看、复制、贴出、另存或清空截图历史。");
         }
         1 => {
             c.card(43, 231);
@@ -417,7 +423,7 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
     } else {
         LINE
     };
-    let toggle = matches!(id, STARTUP | UPDATES | AUTO);
+    let toggle = matches!(id, STARTUP | UPDATES | AUTO | HISTORY | RESTORE);
     if !toggle {
         c.rounded(r, bg, edge, 11);
     }

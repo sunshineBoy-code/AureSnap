@@ -10,9 +10,9 @@ const PREFIX: &str = "dpapi:v1:";
 const READ_ERROR: &str =
     "无法解密 API Key，请用原 Windows 账户打开或在 config.toml 中清空失效的密钥。";
 
-fn transform(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn transform(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     let input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len().try_into().map_err(|_| "密钥过长")?,
+        cbData: bytes.len().try_into().map_err(|_| "数据过长")?,
         pbData: bytes.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
@@ -28,7 +28,7 @@ fn transform(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
                 CRYPTPROTECT_UI_FORBIDDEN,
                 &mut output,
             )
-            .map_err(|_| "Windows 无法加密密钥，未写入配置")?;
+            .map_err(|_| "Windows 无法加密数据，未写入磁盘")?;
         } else {
             CryptUnprotectData(
                 &input,

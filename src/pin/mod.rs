@@ -65,6 +65,8 @@ use crate::ocr::{self, OcrLineBox};
 use crate::platform::{clipboard, tray};
 use crate::types::CapturedImage;
 
+mod session;
+
 const PIN_WINDOW_CLASS: PCWSTR = w!("JietuPinWindowClass");
 
 const WM_PIN_SET_CLICKTHROUGH: u32 = WM_APP + 201;
