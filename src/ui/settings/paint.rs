@@ -279,10 +279,18 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
             );
             if custom {
                 c.card(124, 124);
-                c.text(c.rect(155, 128, 262, 20), "OpenAI 兼容服务", 17, INK, false);
+                c.text(c.rect(155, 128, 185, 20), "OpenAI 兼容服务", 17, INK, false);
                 for (y, title) in [(157, "请求地址"), (188, "模型名称"), (219, "API Key")] {
                     c.label(y, title);
-                    c.edit(223, y, if y == 219 { 183 } else { 273 });
+                    c.edit(
+                        223,
+                        y,
+                        match y {
+                            219 => 183,
+                            188 => 195,
+                            _ => 273,
+                        },
+                    );
                 }
                 c.rounded(c.rect(142, 252, 374, 19), 0xfff2e2, 0xfff2e2, 9);
                 c.symbol(c.rect(146, 252, 15, 19), 0xe72e, 14, 0x995218);

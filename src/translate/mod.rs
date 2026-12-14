@@ -17,6 +17,8 @@ use windows::Win32::Networking::WinHttp::{
 
 use crate::config::AppConfig;
 
+pub(crate) mod ai;
+
 /// Maximum response payload accepted from translation APIs (4 MiB).
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Crisp timeouts for public free translation endpoints so blocked/blackholed hosts fail fast.
@@ -52,6 +54,14 @@ pub const TARGET_LANGUAGES: &[(&str, &str)] = &[
     ("en", "English"),
     ("ja", "日本語"),
     ("ko", "한국어"),
+    ("fr", "法语"),
+    ("de", "德语"),
+    ("es", "西班牙语"),
+    ("it", "意大利语"),
+    ("pt", "葡萄牙语"),
+    ("ru", "俄语"),
+    ("nl", "荷兰语"),
+    ("pl", "波兰语"),
 ];
 
 /// Standard desktop browser User-Agent to avoid 403/429 rejections on public translation endpoints.
@@ -141,12 +151,18 @@ fn is_hangul(c: char) -> bool {
     matches!(c as u32, 0xAC00..=0xD7AF | 0x1100..=0x11FF)
 }
 
-/// Determines the target language code (`"zh-CN"`, `"en"`, `"ja"`, or `"ko"`) from user
+/// Determines the target language code from user
 /// configuration and source text composition.
 ///
 /// When `configured_target` is `"auto"` or empty, Chinese/CJK-dominant text (>= 20% CJK characters,
 /// or >= 2 CJK characters in short text) targets `"en"`, and everything else targets `"zh-CN"`.
 pub fn detect_target_lang(text: &str, configured_target: &str) -> &'static str {
+    if let Some(&(code, _)) = TARGET_LANGUAGES
+        .iter()
+        .find(|(code, _)| *code != "auto" && code.eq_ignore_ascii_case(configured_target.trim()))
+    {
+        return code;
+    }
     match configured_target.trim().to_ascii_lowercase().as_str() {
         "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "zh-hans-cn" | "chinese" => "zh-CN",
         "en" | "en-us" | "en_us" | "en-gb" | "english" => "en",
@@ -914,6 +930,14 @@ pub fn deepl_target_lang_code(target_lang: &str) -> &'static str {
         "en" | "en-us" | "en_us" | "en-gb" | "english" => "EN",
         "ja" | "jp" | "ja-jp" | "japanese" => "JA",
         "ko" | "kr" | "ko-kr" | "korean" => "KO",
+        "fr" => "FR",
+        "de" => "DE",
+        "es" => "ES",
+        "it" => "IT",
+        "pt" => "PT",
+        "ru" => "RU",
+        "nl" => "NL",
+        "pl" => "PL",
         _ => "ZH",
     }
 }
@@ -985,7 +1009,13 @@ pub fn parse_openai_response(body: &str, target_lang: &str) -> Result<Translatio
         .and_then(|choice| choice.get("message"))
         .and_then(|msg| msg.get("content"))
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(|v| {
+            if target_lang.is_empty() {
+                v.trim_matches(['\r', '\n'])
+            } else {
+                v.trim()
+            }
+        })
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "自定义 AI API 响应缺少 choices[0].message.content".to_string())?;
 
@@ -1003,6 +1033,14 @@ fn target_lang_prompt_name(target_lang: &str) -> &'static str {
         "en" => "English",
         "ja" => "Japanese",
         "ko" => "Korean",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "ru" => "Russian",
+        "nl" => "Dutch",
+        "pl" => "Polish",
         _ => "Simplified Chinese",
     }
 }
@@ -1074,7 +1112,7 @@ pub(crate) fn recognize_with_ai(
         messages,
         "",
     )?;
-    Ok(if result.translated_text == "[NO_TEXT]" {
+    Ok(if result.translated_text.trim() == "[NO_TEXT]" {
         String::new()
     } else {
         result.translated_text
@@ -1367,6 +1405,9 @@ fn translate_via_youdao_chunk(
 }
 
 fn translate_via_youdao(text: &str, target_lang: &str) -> Result<TranslationResult, String> {
+    if !matches!(target_lang, "zh-CN" | "en" | "ja" | "ko") {
+        return Err("有道不支持此目标语言，请选择其他翻译服务".into());
+    }
     translate_chunked(text, YOUDAO_CHUNK_MAX_BYTES, |chunk| {
         translate_via_youdao_chunk(chunk, target_lang)
     })
@@ -1555,6 +1596,17 @@ pub fn translate_text_with_engine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_target_has_explicit_routing() {
+        for &(id, _) in &TARGET_LANGUAGES[1..] {
+            assert_eq!(detect_target_lang("Hello", id), id);
+            if id != "zh-CN" {
+                assert_ne!(target_lang_prompt_name(id), "Simplified Chinese");
+                assert_ne!(deepl_target_lang_code(id), "ZH");
+            }
+        }
+    }
 
     #[test]
     fn ai_services_use_separate_profiles_and_report_failures() {

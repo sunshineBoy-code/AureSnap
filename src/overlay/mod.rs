@@ -103,6 +103,7 @@ pub enum OverlayAction {
         screen_y: i32,
     },
     CopyColor(String),
+    Ai(CapturedImage),
     Ocr {
         image: CapturedImage,
         auto_translate: bool,
@@ -422,6 +423,11 @@ impl<'a> OverlayController<'a> {
             }
             ToolbarAction::Redo => {
                 self.doc.redo();
+            }
+            ToolbarAction::Ai => {
+                if let Some((image, _, _)) = self.finalize_image() {
+                    self.finish(OverlayAction::Ai(image));
+                }
             }
             ToolbarAction::Ocr => {
                 if let Some((img, _, _)) = self.finalize_image() {

@@ -103,6 +103,7 @@ pub enum ToolbarAction {
     StrokeWidth,
     Undo,
     Redo,
+    Ai,
     Ocr,
     Translate,
     ScrollCapture,
@@ -137,6 +138,7 @@ pub fn toolbar_tooltip_text(action: ToolbarAction) -> &'static str {
         ToolbarAction::StrokeWidth => "线宽",
         ToolbarAction::Undo => "撤销 (Ctrl+Z)",
         ToolbarAction::Redo => "重做 (Ctrl+Y)",
+        ToolbarAction::Ai => "AI 表格、公式与截图问答",
         ToolbarAction::Ocr => "OCR 文字识别 (O)",
         ToolbarAction::Translate => "OCR 并翻译 (T)",
         ToolbarAction::ScrollCapture => "滚动长截图 (L)",
@@ -336,10 +338,11 @@ impl ToolbarLayout {
         local_seps.push(cursor_x + SEP_GAP / 2);
         cursor_x += SEP_GAP;
 
-        // Group 4: OCR, Translate, Scroll Capture
+        // Group 4: OCR, Translate, AI, Scroll Capture
         let smart_defs = [
             (ToolbarAction::Ocr, "OCR 文字识别 (O)"),
             (ToolbarAction::Translate, "OCR 并翻译 (T)"),
+            (ToolbarAction::Ai, "AI 表格、公式与截图问答"),
             (ToolbarAction::ScrollCapture, "滚动长截图 (L)"),
         ];
         for (i, (act, label)) in smart_defs.iter().enumerate() {
@@ -1499,6 +1502,16 @@ unsafe fn draw_toolbar_icon(
                 &renderer.round_stroke,
             );
         }
+        ToolbarAction::Ai => {
+            renderer.rt.DrawText(
+                &to_wide("AI"),
+                &renderer.ui_text_center,
+                &r,
+                &renderer.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
         ToolbarAction::Ocr => {
             // Crisp 4-corner scanner brackets surrounding centered "文" glyph.
             let b = 8.5f32;
@@ -2195,10 +2208,11 @@ mod tests {
             "[Alt+C] 复制色值  [Shift] 切换格式"
         );
 
-        // Verify the 3 new smart-action buttons exist and are hit-testable
+        // Verify the smart-action buttons exist and are hit-testable
         for expected in [
             ToolbarAction::Ocr,
             ToolbarAction::Translate,
+            ToolbarAction::Ai,
             ToolbarAction::ScrollCapture,
         ] {
             let btn = tb

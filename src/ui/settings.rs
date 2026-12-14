@@ -56,6 +56,10 @@ const NETWORK: i32 = 43;
 const CUSTOM: i32 = 44;
 const TEST_OCR: i32 = 45;
 const TEST_TRANS: i32 = 46;
+const PROVIDER_OCR: i32 = 47;
+const PROVIDER_TRANS: i32 = 48;
+const MODELS_OCR: i32 = 49;
+const MODELS_TRANS: i32 = 50;
 const NAV: i32 = 100;
 const PAGES: [&str; 8] = [
     "通用",
@@ -76,9 +80,21 @@ const EDIT_PAGES: [&[i32]; 8] = [
     &[COLOR, STROKE, FONT, MOSAIC],
     &[ZOOM, OPACITY],
     &[
-        TEST_OCR, LOCAL, VISION, OCR, OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR,
+        PROVIDER_OCR,
+        MODELS_OCR,
+        TEST_OCR,
+        LOCAL,
+        VISION,
+        OCR,
+        OCR_URL,
+        OCR_MODEL,
+        OCR_KEY,
+        OCR_SHOW,
+        OCR_CLEAR,
     ],
     &[
+        PROVIDER_TRANS,
+        MODELS_TRANS,
         TEST_TRANS,
         TARGET,
         NETWORK,
@@ -108,7 +124,12 @@ const BUILTINS: &[(&str, &str)] = &[
 mod paint;
 
 // Standard DLGTEMPLATE and DLGITEMTEMPLATE use WORD strings and DWORD alignment.
-fn template() -> Vec<u32> {
+pub(super) fn dialog_template(
+    title: &str,
+    width: u16,
+    height: u16,
+    controls: impl FnOnce(&mut dyn FnMut(i32, u16, i32, [u16; 4], &str)),
+) -> Vec<u32> {
     let style = WS_POPUP.0
         | WS_CLIPCHILDREN.0
         | WS_CAPTION.0
@@ -122,16 +143,16 @@ fn template() -> Vec<u32> {
         0,
         0,
         0,
-        534,
-        354,
+        width,
+        height,
         0,
         0,
     ];
-    words.extend("HG Prism · 设置中心\0".encode_utf16());
-    let height = unsafe {
+    words.extend(title.encode_utf16().chain([0]));
+    let screen_height = unsafe {
         GetSystemMetrics(SM_CYSCREEN) * 96 / windows::Win32::UI::HiDpi::GetDpiForSystem() as i32
     };
-    words.push(if height < 820 { 8 } else { 9 });
+    words.push(if screen_height < 820 { 8 } else { 9 });
     words.extend("Microsoft YaHei UI\0".encode_utf16());
     let mut add = |id: i32, class: u16, flags: i32, rect: [u16; 4], title: &str| {
         if words.len() % 2 != 0 {
@@ -146,98 +167,110 @@ fn template() -> Vec<u32> {
         words.extend(title.encode_utf16());
         words.extend([0, 0]);
     };
-    const BUTTON: u16 = 0x80;
-    const EDIT: u16 = 0x81;
-    for (i, name) in PAGES.iter().enumerate() {
-        add(
-            NAV + i as i32,
-            BUTTON,
-            BS_OWNERDRAW,
-            [6, 50 + i as u16 * 28 + if i >= 5 { 7 } else { 0 }, 112, 24],
-            name,
-        );
-    }
-    for (id, y, label) in [
-        (STARTUP, 62, "开机自动启动"),
-        (UPDATES, 95, "启动时检查更新"),
-        (AUTO, 63, "复制或贴出截图时自动保存（含长截图）"),
-    ] {
-        add(id, BUTTON, BS_OWNERDRAW, [155, y, 345, 16], label);
-    }
-    add(
-        HOTKEYS,
-        BUTTON,
-        BS_OWNERDRAW,
-        [155, 243, 122, 21],
-        "保存并设置快捷键…",
-    );
-    add(DIRECTORY, EDIT, ES_AUTOHSCROLL, [156, 87, 275, 14], "");
-    add(BROWSE, BUTTON, BS_OWNERDRAW, [441, 84, 59, 20], "浏览…");
-    for (id, y) in [(FORMAT, 115), (DELAY, 174), (TARGET, 54), (ENGINE, 128)] {
-        add(id, BUTTON, BS_OWNERDRAW, [359, y - 1, 141, 19], "");
-    }
-    for (id, y) in [
-        (QUALITY, 146),
-        (FRAMES, 227),
-        (INTERVAL, 259),
-        (COLOR, 61),
-        (STROKE, 94),
-        (FONT, 127),
-        (MOSAIC, 160),
-        (ZOOM, 61),
-        (OPACITY, 94),
-        (OCR, 130),
-    ] {
-        add(id, EDIT, ES_AUTOHSCROLL, [363, y, 133, 14], "");
-    }
-    for (id, x, label) in [
-        (LOCAL, 359, "本地识别"),
-        (VISION, 430, "自定义"),
-        (NETWORK, 359, "内置联网"),
-        (CUSTOM, 430, "自定义"),
-    ] {
-        add(id, BUTTON, BS_OWNERDRAW, [x, 86, 70, 20], label);
-    }
-    for (url, model, key, show, clear) in [
-        (OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR),
-        (TRANS_URL, TRANS_MODEL, TRANS_KEY, TRANS_SHOW, TRANS_CLEAR),
-    ] {
-        add(url, EDIT, ES_AUTOHSCROLL, [223, 157, 273, 14], "");
-        add(model, EDIT, ES_AUTOHSCROLL, [223, 188, 273, 14], "");
-        add(
-            key,
-            EDIT,
-            ES_AUTOHSCROLL | ES_PASSWORD,
-            [223, 219, 183, 14],
-            "",
-        );
-        add(show, BUTTON, BS_OWNERDRAW, [414, 216, 41, 20], "查看");
-        add(clear, BUTTON, BS_OWNERDRAW, [459, 216, 41, 20], "清除");
-    }
-    for id in [TEST_OCR, TEST_TRANS] {
-        add(id, BUTTON, BS_OWNERDRAW, [430, 128, 70, 19], "测试连接");
-    }
-    add(
-        RESET,
-        BUTTON,
-        BS_OWNERDRAW,
-        [142, 324, 82, 20],
-        "恢复本页默认",
-    );
-    add(2, BUTTON, BS_OWNERDRAW, [402, 324, 52, 20], "取消");
-    add(1, BUTTON, BS_OWNERDRAW, [461, 324, 55, 20], "保存");
+    controls(&mut add);
     words
         .chunks(2)
         .map(|pair| u32::from(pair[0]) | (u32::from(*pair.get(1).unwrap_or(&0)) << 16))
         .collect()
 }
 
-fn set(hwnd: HWND, id: i32, value: impl ToString) {
+fn template() -> Vec<u32> {
+    dialog_template("HG Prism · 设置中心", 534, 354, |add| {
+        const BUTTON: u16 = 0x80;
+        const EDIT: u16 = 0x81;
+        for (i, name) in PAGES.iter().enumerate() {
+            add(
+                NAV + i as i32,
+                BUTTON,
+                BS_OWNERDRAW,
+                [6, 50 + i as u16 * 28 + if i >= 5 { 7 } else { 0 }, 112, 24],
+                name,
+            );
+        }
+        for (id, y, label) in [
+            (STARTUP, 62, "开机自动启动"),
+            (UPDATES, 95, "启动时检查更新"),
+            (AUTO, 63, "复制或贴出截图时自动保存（含长截图）"),
+        ] {
+            add(id, BUTTON, BS_OWNERDRAW, [155, y, 345, 16], label);
+        }
+        add(
+            HOTKEYS,
+            BUTTON,
+            BS_OWNERDRAW,
+            [155, 243, 122, 21],
+            "保存并设置快捷键…",
+        );
+        add(DIRECTORY, EDIT, ES_AUTOHSCROLL, [156, 87, 275, 14], "");
+        add(BROWSE, BUTTON, BS_OWNERDRAW, [441, 84, 59, 20], "浏览…");
+        for (id, y) in [(FORMAT, 115), (DELAY, 174), (TARGET, 54), (ENGINE, 128)] {
+            add(id, BUTTON, BS_OWNERDRAW, [359, y - 1, 141, 19], "");
+        }
+        for (id, y) in [
+            (QUALITY, 146),
+            (FRAMES, 227),
+            (INTERVAL, 259),
+            (COLOR, 61),
+            (STROKE, 94),
+            (FONT, 127),
+            (MOSAIC, 160),
+            (ZOOM, 61),
+            (OPACITY, 94),
+            (OCR, 130),
+        ] {
+            add(id, EDIT, ES_AUTOHSCROLL, [363, y, 133, 14], "");
+        }
+        for (id, x, label) in [
+            (LOCAL, 359, "本地识别"),
+            (VISION, 430, "自定义"),
+            (NETWORK, 359, "内置联网"),
+            (CUSTOM, 430, "自定义"),
+        ] {
+            add(id, BUTTON, BS_OWNERDRAW, [x, 86, 70, 20], label);
+        }
+        for (url, model, key, show, clear) in [
+            (OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR),
+            (TRANS_URL, TRANS_MODEL, TRANS_KEY, TRANS_SHOW, TRANS_CLEAR),
+        ] {
+            add(url, EDIT, ES_AUTOHSCROLL, [223, 157, 273, 14], "");
+            add(model, EDIT, ES_AUTOHSCROLL, [223, 188, 195, 14], "");
+            add(
+                key,
+                EDIT,
+                ES_AUTOHSCROLL | ES_PASSWORD,
+                [223, 219, 183, 14],
+                "",
+            );
+            add(show, BUTTON, BS_OWNERDRAW, [414, 216, 41, 20], "查看");
+            add(clear, BUTTON, BS_OWNERDRAW, [459, 216, 41, 20], "清除");
+        }
+        for id in [PROVIDER_OCR, PROVIDER_TRANS] {
+            add(id, BUTTON, BS_OWNERDRAW, [350, 128, 74, 19], "服务商预设");
+        }
+        for id in [MODELS_OCR, MODELS_TRANS] {
+            add(id, BUTTON, BS_OWNERDRAW, [430, 185, 70, 20], "获取模型");
+        }
+        for id in [TEST_OCR, TEST_TRANS] {
+            add(id, BUTTON, BS_OWNERDRAW, [430, 128, 70, 19], "测试连接");
+        }
+        add(
+            RESET,
+            BUTTON,
+            BS_OWNERDRAW,
+            [142, 324, 82, 20],
+            "恢复本页默认",
+        );
+        add(2, BUTTON, BS_OWNERDRAW, [402, 324, 52, 20], "取消");
+        add(1, BUTTON, BS_OWNERDRAW, [461, 324, 55, 20], "保存");
+    })
+}
+
+pub(super) fn set(hwnd: HWND, id: i32, value: impl ToString) {
     unsafe {
         let _ = SetDlgItemTextW(hwnd, id, &HSTRING::from(value.to_string()));
     }
 }
-fn text(hwnd: HWND, id: i32) -> String {
+pub(super) fn text(hwnd: HWND, id: i32) -> String {
     let mut buf = [0u16; 32768];
     let len = unsafe { GetDlgItemTextW(hwnd, id, &mut buf) };
     String::from_utf16_lossy(&buf[..len as usize])
@@ -362,15 +395,39 @@ unsafe fn pick(hwnd: HWND, id: i32) {
     let Ok(button) = GetDlgItem(hwnd, id) else {
         return;
     };
+    let active = GetWindowLongPtrW(button, GWLP_USERDATA) as usize;
+    if let Some(i) = popup(hwnd, id, options.iter().map(|v| v.1), Some(active)) {
+        if i != active {
+            select(hwnd, id, i, options[i].1);
+            dirty(hwnd);
+        }
+    }
+}
+
+unsafe fn popup<'a>(
+    hwnd: HWND,
+    id: i32,
+    labels: impl Iterator<Item = &'a str>,
+    active: Option<usize>,
+) -> Option<usize> {
+    let Ok(button) = GetDlgItem(hwnd, id) else {
+        return None;
+    };
     let mut rect = windows::Win32::Foundation::RECT::default();
     if GetWindowRect(button, &mut rect).is_err() {
-        return;
+        return None;
     }
-    let Ok(menu) = CreatePopupMenu() else { return };
-    let active = GetWindowLongPtrW(button, GWLP_USERDATA) as usize;
-    for (i, (_, label)) in options.iter().enumerate() {
-        let flags = if active == i { MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(*label));
+    let Ok(menu) = CreatePopupMenu() else {
+        return None;
+    };
+
+    for (i, label) in labels.enumerate() {
+        let flags = if active == Some(i) {
+            MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(label.replace('&', "&&")));
     }
     let cmd = TrackPopupMenu(
         menu,
@@ -383,13 +440,7 @@ unsafe fn pick(hwnd: HWND, id: i32) {
     )
     .0;
     let _ = DestroyMenu(menu);
-    if cmd > 0 {
-        let i = cmd as usize - 1;
-        if i != active {
-            select(hwnd, id, i, options[i].1);
-            dirty(hwnd);
-        }
-    }
+    (cmd as usize).checked_sub(1)
 }
 
 fn invalid(hwnd: HWND, id: i32, message: String) -> String {
@@ -533,8 +584,10 @@ fn visible(id: i32, flags: isize) -> bool {
     match id {
         OCR => flags & AI == 0,
         ENGINE => flags & TRANSLATOR == 0,
-        TEST_OCR | OCR_URL..=OCR_CLEAR => flags & AI != 0,
-        TEST_TRANS | TRANS_URL..=TRANS_CLEAR => flags & TRANSLATOR != 0,
+        PROVIDER_OCR | MODELS_OCR | TEST_OCR | OCR_URL..=OCR_CLEAR => flags & AI != 0,
+        PROVIDER_TRANS | MODELS_TRANS | TEST_TRANS | TRANS_URL..=TRANS_CLEAR => {
+            flags & TRANSLATOR != 0
+        }
         _ => true,
     }
 }
@@ -663,7 +716,8 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     set(hwnd, id - 2, "");
                     mask(hwnd, id - 2, true);
                 }
-                TEST_OCR | TEST_TRANS => probe::start(hwnd, id),
+                PROVIDER_OCR | PROVIDER_TRANS => probe::preset(hwnd, id),
+                MODELS_OCR | MODELS_TRANS | TEST_OCR | TEST_TRANS => probe::start(hwnd, id),
                 RESET => {
                     populate_page(
                         hwnd,
@@ -786,6 +840,9 @@ mod tests {
         assert!(!visible(TEST_OCR, state(hwnd)));
         click(VISION);
         assert!(visible(TEST_OCR, state(hwnd)));
+        assert!(visible(MODELS_OCR, state(hwnd)));
+        assert!(!visible(MODELS_TRANS, state(hwnd)));
+        assert!(unsafe { GetDlgItem(hwnd, PROVIDER_OCR) }.is_ok());
         assert!(read_form(hwnd, cfg.clone()).is_err());
         set(hwnd, OCR_URL, "https://example.org/v1");
         set(hwnd, OCR_KEY, "test-key");
