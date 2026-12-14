@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -117,6 +117,57 @@ impl Default for PinManager {
     }
 }
 
+pub(crate) fn work_area(x: i32, y: i32) -> RECT {
+    use windows::Win32::Graphics::Gdi::{
+        MonitorFromPoint, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as _,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = GetMonitorInfoW(
+            MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+            &mut info,
+        );
+    }
+    info.rcWork
+}
+
+fn fit_pin(x: i32, y: i32, w: u32, h: u32, area: RECT) -> (i32, i32, i32, i32, f32) {
+    let aw = (area.right - area.left).max(MIN_WINDOW_DIM);
+    let ah = (area.bottom - area.top).max(MIN_WINDOW_DIM);
+    let scale = (aw as f32 / w as f32)
+        .min(ah as f32 / h as f32)
+        .clamp(MIN_SCALE, 1.);
+    let width = ((w as f32 * scale).round() as i32).max(MIN_WINDOW_DIM);
+    let height = ((h as f32 * scale).round() as i32).max(MIN_WINDOW_DIM);
+    (
+        x.clamp(area.left, (area.right - width).max(area.left)),
+        y.clamp(area.top, (area.bottom - height).max(area.top)),
+        width,
+        height,
+        scale,
+    )
+}
+
+#[test]
+fn long_pin_stays_on_negative_monitor() {
+    let work = RECT {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1040,
+    };
+    for height in [8192, 5424, 16384] {
+        let (x, y, w, h, scale) = fit_pin(-1080, -14460, 1000, height, work);
+        assert!(x >= work.left && x + w <= work.right && y >= 0 && y < work.bottom && scale < 1.);
+        if height <= 8192 {
+            assert!(y + h <= work.bottom);
+        }
+    }
+}
+
 impl PinManager {
     /// Creates an empty `PinManager`.
     pub fn new() -> Self {
@@ -157,11 +208,12 @@ impl PinManager {
     /// Creates a new borderless, topmost pinned window displaying `img` at `(screen_x, screen_y)`.
     pub fn create_pin(
         &mut self,
-        img: CapturedImage,
+        img: impl Into<Arc<CapturedImage>>,
         screen_x: i32,
         screen_y: i32,
         config: &AppConfig,
     ) -> Result<(), String> {
+        let img = img.into();
         if img.width == 0 || img.height == 0 {
             return Err("cannot pin an empty image".to_string());
         }
@@ -180,8 +232,13 @@ impl PinManager {
         let factory = self.ensure_factory()?;
         let dwrite_factory = self.ensure_dwrite_factory()?;
 
-        let width = (img.width as i32).max(MIN_WINDOW_DIM);
-        let height = (img.height as i32).max(MIN_WINDOW_DIM);
+        let (screen_x, screen_y, width, height, scale) = fit_pin(
+            screen_x,
+            screen_y,
+            img.width,
+            img.height,
+            work_area(screen_x, screen_y),
+        );
         let ocr_img = img.clone();
         let ocr_lang = config.ocr_language.clone();
 
@@ -206,14 +263,14 @@ impl PinManager {
             text_sel_start: None,
             text_sel_end: None,
             selected_text: String::new(),
-            scale: 1.0,
+            scale,
             opacity: 1.0,
             rotation_quarters: 0,
             flip_h: false,
             flip_v: false,
             click_through: false,
             collapsed: false,
-            pre_collapse_scale: 1.0,
+            pre_collapse_scale: scale,
             is_focused: false,
             zoom_step: config.pin_zoom_step.clamp(0.02, 0.5),
             opacity_step: config.pin_opacity_step.clamp(0.02, 0.5),
@@ -368,7 +425,7 @@ struct PinWindowState {
     sel_highlight_brush: Option<ID2D1SolidColorBrush>,
     hud_text_format: Option<IDWriteTextFormat>,
     hud_text: Option<String>,
-    image: CapturedImage,
+    image: Arc<CapturedImage>,
     ocr_lines: Vec<OcrLineBox>,
     selecting_text: bool,
     text_sel_start: Option<(f32, f32)>,

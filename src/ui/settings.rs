@@ -294,7 +294,12 @@ pub(super) fn set(hwnd: HWND, id: i32, value: impl ToString) {
     }
 }
 pub(super) fn text(hwnd: HWND, id: i32) -> String {
-    let mut buf = [0u16; 32768];
+    let len = unsafe {
+        GetDlgItem(hwnd, id)
+            .map(|h| GetWindowTextLengthW(h))
+            .unwrap_or(0)
+    };
+    let mut buf = vec![0u16; (len as usize).min(32767) + 1];
     let len = unsafe { GetDlgItemTextW(hwnd, id, &mut buf) };
     String::from_utf16_lossy(&buf[..len as usize])
         .trim()
@@ -668,11 +673,51 @@ fn mask(hwnd: HWND, id: i32, hidden: bool) {
         }
     }
 }
+// Compare displayed values, including temporarily invalid numeric edits, without
+// validating the form or reading the configuration file on each keystroke.
+#[derive(PartialEq)]
+struct Snapshot {
+    mode: isize,
+    fields: Vec<String>,
+}
+impl Snapshot {
+    fn read(hwnd: HWND) -> Self {
+        let mut fields = Vec::new();
+        controls(&mut |id, class, _, _, _| {
+            if class == 0x81 || matches!(id, THEME | DELAY | ENGINE | TARGET | FORMAT) {
+                fields.push(text(hwnd, id));
+            } else if matches!(id, STARTUP | UPDATES | HISTORY | RESTORE | AUTO) {
+                fields.push(checked(hwnd, id).to_string());
+            }
+        });
+        Self {
+            mode: state(hwnd) & (AI | TRANSLATOR),
+            fields,
+        }
+    }
+}
+struct Initial {
+    form: Snapshot,
+    hotkeys: Vec<String>,
+}
+thread_local! {
+    static INITIAL: std::cell::RefCell<std::collections::HashMap<usize,Initial>> = std::cell::RefCell::default();
+}
 fn dirty(hwnd: HWND) {
     let flags = state(hwnd);
-    if flags & READY != 0 && flags & DIRTY == 0 {
+    if flags & READY == 0 {
+        return;
+    }
+    let current = Snapshot::read(hwnd);
+    let changed = INITIAL.with(|cache| {
+        cache
+            .borrow()
+            .get(&(hwnd.0 as usize))
+            .is_some_and(|v| v.form != current)
+    });
+    if changed != (flags & DIRTY != 0) {
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, flags | DIRTY);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, flags ^ DIRTY);
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
         }
     }
@@ -698,16 +743,21 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     }
     match msg {
         WM_INITDIALOG => {
-            populate(
-                hwnd,
-                &*(lp.0 as *const AppConfig),
-                tray::is_autostart_enabled(),
-            );
+            let cfg = &*(lp.0 as *const AppConfig);
+            populate(hwnd, cfg, tray::is_autostart_enabled());
+            let form = Snapshot::read(hwnd);
+            let hotkeys = super::hotkey_window::extract_form_values(cfg).to_vec();
+            INITIAL.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .insert(hwnd.0 as usize, Initial { form, hotkeys })
+            });
             show_page(hwnd, state(hwnd));
         }
         WM_CLOSE => cancel(hwnd),
         WM_TIMER if wp.0 == probe::TIMER => probe::poll(hwnd),
         WM_DESTROY => {
+            INITIAL.with(|cache| cache.borrow_mut().remove(&(hwnd.0 as usize)));
             probe::clear(hwnd);
             return 0;
         }
@@ -732,7 +782,8 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     } else {
                         state(hwnd) | bit
                     };
-                    show_page(hwnd, flags | DIRTY);
+                    show_page(hwnd, flags);
+                    dirty(hwnd);
                 }
                 OCR_SHOW | TRANS_SHOW => {
                     let shown = SendDlgItemMessageW(
@@ -758,7 +809,8 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         false,
                         Some((state(hwnd) & PAGE_MASK) as usize),
                     );
-                    show_page(hwnd, state(hwnd) | DIRTY);
+                    show_page(hwnd, state(hwnd));
+                    dirty(hwnd);
                 }
                 THEME | FORMAT | DELAY | ENGINE | TARGET => pick(hwnd, id),
                 AUTO | UPDATES | STARTUP | HISTORY | RESTORE => {
@@ -876,8 +928,12 @@ mod tests {
         assert_eq!(read_form(hwnd, cfg.clone()).unwrap(), cfg);
         assert_eq!(text(hwnd, THEME), "跟随系统");
         select(hwnd, THEME, 2, "深色");
+        dirty(hwnd);
+        assert_ne!(state(hwnd) & DIRTY, 0);
         assert_eq!(read_form(hwnd, cfg.clone()).unwrap().theme, "dark");
         select(hwnd, THEME, 0, "跟随系统");
+        dirty(hwnd);
+        assert_eq!(state(hwnd) & DIRTY, 0);
         unsafe {
             use windows::Win32::Foundation::RECT;
             let mut sizes = Vec::new();
@@ -912,6 +968,7 @@ mod tests {
             assert_ne!(state(hwnd) & DIRTY, 0);
             click(id);
             assert_eq!(checked(hwnd, id), initial);
+            assert_eq!(state(hwnd) & DIRTY, 0);
         }
         click(NAV + 5);
         assert!(!visible(TEST_OCR, state(hwnd)));

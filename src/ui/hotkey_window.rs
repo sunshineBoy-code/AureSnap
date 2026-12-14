@@ -45,9 +45,6 @@ use crate::config::{
     MOD_SHIFT, MOD_WIN,
 };
 
-/// Custom window message posted to `owner_hwnd` after hotkeys are saved to disk.
-pub const WM_HOTKEYS_UPDATED: u32 = 0x8000 + 302;
-
 const HOTKEY_WINDOW_CLASS: PCWSTR = w!("HgJietuHotkeySettingsWindow");
 
 /// Total number of configurable hotkey rows (3 global + 9 overlay/feature).
@@ -241,23 +238,33 @@ pub(crate) struct HotkeyWindowLayout {
     pub buttons: [ControlRect; 3],
 }
 
+// Keep the recorder legible when Windows caps the outer size to the work area.
+fn fitted_dpi(w: i32, h: i32, dpi: u32) -> u32 {
+    dpi.min((w.max(0) as u32 * 96 / 380).min(h.max(0) as u32 * 96 / 405))
+        .max(96)
+}
+
 pub(crate) fn compute_layout(client_w: i32, client_h: i32, dpi: u32) -> HotkeyWindowLayout {
+    let dpi = fitted_dpi(client_w, client_h, dpi);
     let scale = |px: i32| ((px as i64 * dpi.max(96) as i64 + 48) / 96) as i32;
 
     let cw = client_w.max(scale(360));
-    let ch = client_h.max(scale(420));
+    let ch = client_h;
+    // On short work areas spend less of the available height on row gaps.
+    let compact = ch < scale(500);
+    let spacing = |normal, small| scale(if compact { small } else { normal });
     let pad_x = scale(18);
-    let pad_y = scale(14);
+    let pad_y = spacing(14, 5);
     let content_w = (cw - pad_x * 2).max(scale(260));
 
     let header_h = scale(22);
-    let header_gap = scale(6);
-    let section_gap = scale(12);
-    let row_gap = scale(6);
+    let header_gap = spacing(6, 2);
+    let section_gap = spacing(12, 4);
+    let row_gap = spacing(6, 2);
     let hint_h = scale(20);
-    let hint_gap = scale(8);
-    let btn_gap_y = scale(10);
-    let btn_h = scale(32);
+    let hint_gap = spacing(8, 3);
+    let btn_gap_y = spacing(10, 4);
+    let btn_h = spacing(32, 28);
 
     // Compute row height dynamically so all 12 rows fit cleanly inside the client area.
     let fixed_h = pad_y * 2
@@ -269,8 +276,8 @@ pub(crate) fn compute_layout(client_w: i32, client_h: i32, dpi: u32) -> HotkeyWi
         + hint_h
         + btn_gap_y
         + btn_h;
-    let avail_rows_h = (ch - fixed_h).max(scale(22 * HOTKEY_ROW_COUNT as i32));
-    let row_h = (avail_rows_h / HOTKEY_ROW_COUNT as i32).clamp(scale(22), scale(30));
+    let avail_rows_h = (ch - fixed_h).max(0);
+    let row_h = (avail_rows_h / HOTKEY_ROW_COUNT as i32).min(scale(30));
 
     let input_w = (content_w * 46 / 100).clamp(scale(140), scale(220));
     let col_gap = scale(12);
@@ -777,6 +784,11 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
         }
     }
 
+    let client = unsafe {
+        theme::initialize(hwnd);
+        theme::bounds(hwnd)
+    };
+    let dpi = fitted_dpi(client.right, client.bottom, dpi);
     let body_font = create_ui_font(dpi, 14, FW_NORMAL.0 as i32);
     let section_font = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
     let hint_font = create_ui_font(dpi, 12, FW_NORMAL.0 as i32);
@@ -959,7 +971,7 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        theme::initialize(hwnd);
+        theme::apply(hwnd);
     }
 
     layout_controls(hwnd, children);
@@ -1011,7 +1023,9 @@ unsafe extern "system" fn hotkey_wnd_proc(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            let dpi = (wparam.0 & 0xffff) as u32;
+            theme::fit(hwnd, *(lparam.0 as *const RECT));
+            let client = theme::bounds(hwnd);
+            let dpi = fitted_dpi(client.right, client.bottom, (wparam.0 & 0xffff) as u32);
             let body = create_ui_font(dpi, 14, FW_NORMAL.0 as i32);
             let heading = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
             let hint = create_ui_font(dpi, 12, FW_NORMAL.0 as i32);
@@ -1037,7 +1051,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
             for font in old {
                 let _ = DeleteObject(HGDIOBJ(font.0));
             }
-            theme::fit(hwnd, *(lparam.0 as *const RECT));
+            layout_controls(hwnd, ch);
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
@@ -1116,21 +1130,15 @@ unsafe extern "system" fn hotkey_wnd_proc(
                             .and_then(|cfg| apply_and_validate_form(&cfg, &form_values))
                         {
                             Ok(updated) => {
-                                if let Err(err) = updated.save() {
-                                    show_warning_box(
-                                        hwnd,
-                                        &format!("保存快捷键配置失败：\n{}", err),
-                                    );
+                                if let Err(err) = crate::save_hotkeys(owner, updated) {
+                                    show_warning_box(hwnd, &err);
                                     return LRESULT(0);
                                 }
-                                if !owner.is_invalid() && IsWindow(owner).as_bool() {
-                                    let _ = PostMessageW(
-                                        owner,
-                                        WM_HOTKEYS_UPDATED,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
+                                crate::platform::tray::show_balloon_tip(
+                                    owner,
+                                    "HG Prism",
+                                    "快捷键已保存并生效",
+                                );
                                 let _ = DestroyWindow(hwnd);
                             }
                             Err(msg) => {
@@ -1245,7 +1253,14 @@ mod tests {
 
     #[test]
     fn compute_layout_produces_non_overlapping_rows_and_buttons() {
-        for &(w, h, dpi) in &[(484, 557, 96), (720, 820, 144)] {
+        for &(w, h, dpi) in &[
+            (484, 557, 96),
+            (720, 820, 144),
+            (720, 648, 144),
+            (968, 924, 192),
+            (1200, 924, 240),
+            (968, 572, 192),
+        ] {
             let layout = compute_layout(w, h, dpi);
             assert!(layout.global_header.y + layout.global_header.h <= layout.inputs[0].y);
             for i in 0..GLOBAL_ROW_COUNT - 1 {

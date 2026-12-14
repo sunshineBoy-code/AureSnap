@@ -5,6 +5,7 @@
 pub mod annotation;
 pub mod capture;
 pub mod config;
+mod diagnostics;
 pub mod ocr;
 pub mod overlay;
 pub mod pin;
@@ -57,7 +58,6 @@ use crate::platform::tray::{
 };
 use crate::platform::{clipboard, tray};
 use crate::scroll::ScrollCaptureAction;
-use crate::ui::hotkey_window::WM_HOTKEYS_UPDATED;
 use crate::ui::result_window::WM_PIN_TEXT_REQUEST;
 use crate::updater::{UpdateCheckOutcome, UpdateInfo};
 use crate::win_detect::WindowDetector;
@@ -575,7 +575,8 @@ fn dispatch_scroll_action(
     match result {
         Ok(ScrollCaptureAction::Cancelled) => {}
         Ok(ScrollCaptureAction::CopyToClipboard(img)) => {
-            ui::history::record(hwnd, &img, cfg);
+            let img = Arc::new(img);
+            ui::history::record(hwnd, img.clone(), cfg);
             tray::auto_save(hwnd, &img, cfg);
             if let Err(err) = clipboard::copy_image_to_clipboard(&img) {
                 tray::show_balloon_tip(hwnd, "图片复制失败", &err);
@@ -583,7 +584,7 @@ fn dispatch_scroll_action(
         }
         Ok(ScrollCaptureAction::SaveToFile(img)) => {
             if tray::save_with_retry(hwnd, &img, &cfg.default_save_format, cfg.jpeg_quality) {
-                ui::history::record(hwnd, &img, cfg);
+                ui::history::record(hwnd, Arc::new(img), cfg);
             }
         }
         Ok(ScrollCaptureAction::PinToScreen {
@@ -591,7 +592,8 @@ fn dispatch_scroll_action(
             screen_x,
             screen_y,
         }) => {
-            ui::history::record(hwnd, &image, cfg);
+            let image = Arc::new(image);
+            ui::history::record(hwnd, image.clone(), cfg);
             tray::auto_save(hwnd, &image, cfg);
             create_pin(hwnd, cell, image, screen_x, screen_y);
         }
@@ -712,7 +714,8 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
     match action {
         OverlayAction::Cancelled => {}
         OverlayAction::CopyToClipboard(img) => {
-            ui::history::record(hwnd, &img, &cfg);
+            let img = Arc::new(img);
+            ui::history::record(hwnd, img.clone(), &cfg);
             tray::auto_save(hwnd, &img, &cfg);
             if let Err(err) = clipboard::copy_image_to_clipboard(&img) {
                 tray::show_balloon_tip(hwnd, "图片复制失败", &err);
@@ -720,7 +723,7 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
         }
         OverlayAction::SaveToFile(img) => {
             if tray::save_with_retry(hwnd, &img, &cfg.default_save_format, cfg.jpeg_quality) {
-                ui::history::record(hwnd, &img, &cfg);
+                ui::history::record(hwnd, Arc::new(img), &cfg);
             }
         }
         OverlayAction::PinToScreen {
@@ -728,7 +731,8 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
             screen_x,
             screen_y,
         } => {
-            ui::history::record(hwnd, &image, &cfg);
+            let image = Arc::new(image);
+            ui::history::record(hwnd, image.clone(), &cfg);
             tray::auto_save(hwnd, &image, &cfg);
             create_pin(hwnd, cell, image, screen_x, screen_y);
         }
@@ -754,7 +758,7 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
 fn create_pin(
     hwnd: HWND,
     cell: &RefCell<ControllerState>,
-    img: types::CapturedImage,
+    img: Arc<types::CapturedImage>,
     x: i32,
     y: i32,
 ) {
@@ -768,7 +772,7 @@ fn create_pin(
                 (top + 8192).min(img.height) as i32,
             )) {
                 let offset = 20 * i as i32;
-                create_pin(hwnd, cell, part, x + offset, y + offset);
+                create_pin(hwnd, cell, Arc::new(part), x + offset, y + offset);
             }
         }
         return;
@@ -802,9 +806,10 @@ fn pin_at_cursor(
         tray::show_balloon_tip(hwnd, "贴图失败", "无法获取鼠标位置");
         return;
     }
-    let x = pt.x - (img.width as i32) / 2;
-    let y = pt.y - (img.height as i32) / 2;
-    create_pin(hwnd, cell, img, x, y);
+    let work = pin::work_area(pt.x, pt.y);
+    let x = (pt.x - (img.width as i32) / 2).max(work.left);
+    let y = (pt.y - (img.height as i32) / 2).max(work.top);
+    create_pin(hwnd, cell, Arc::new(img), x, y);
 }
 
 fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig) {
@@ -849,6 +854,37 @@ fn toggle_autostart(hwnd: HWND) {
     }
 }
 
+fn save_hotkeys(hwnd: HWND, next: AppConfig) -> Result<(), String> {
+    with_controller_state(hwnd, |cell| {
+        let mut state = cell.try_borrow_mut().map_err(|_| "程序正忙，请稍后重试")?;
+        replace_hotkeys(hwnd, &state.config, &next, || next.save())?;
+        let values = ui::hotkey_window::extract_form_values(&next);
+        for (row, value) in ui::hotkey_window::HOTKEY_ROWS.iter().zip(values) {
+            row.field.write_to(&mut state.config, value);
+        }
+        Ok(())
+    })
+    .ok_or("无法访问主窗口")?
+}
+
+fn replace_hotkeys(
+    hwnd: HWND,
+    previous: &AppConfig,
+    next: &AppConfig,
+    persist: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    tray::unregister_app_hotkeys(hwnd);
+    let result = tray::register_app_hotkeys(hwnd, next).and_then(|_| persist());
+    if let Err(err) = result {
+        tray::unregister_app_hotkeys(hwnd);
+        return Err(match tray::register_app_hotkeys(hwnd, previous) {
+            Ok(()) => format!("已恢复原快捷键，请修改配置后重试。{err}"),
+            Err(old) => format!("原快捷键未完全恢复：{old}。新配置错误：{err}"),
+        });
+    }
+    Ok(())
+}
+
 fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>, success_msg: &str) {
     use ui::hotkey_window::{apply_and_validate_form, extract_form_values};
 
@@ -865,19 +901,14 @@ fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>, succes
         tray::show_balloon_tip(hwnd, "配置未生效", "程序正忙，请稍后重试");
         return;
     };
-    tray::unregister_app_hotkeys(hwnd);
-    if let Err(err) = tray::register_app_hotkeys(hwnd, &new_cfg) {
-        tray::unregister_app_hotkeys(hwnd);
-        let message = match tray::register_app_hotkeys(hwnd, &state.config) {
-            Ok(()) => format!("已恢复原快捷键，请修改配置后重试。{err}"),
-            Err(old_err) => format!("原快捷键未完全恢复：{old_err}。新配置错误：{err}"),
-        };
+    if let Err(message) = replace_hotkeys(hwnd, &state.config, &new_cfg, || Ok(())) {
         drop(state);
         tray::show_balloon_tip(hwnd, "配置未生效", &message);
         return;
     }
     let clear_pins = state.config.restore_pins && !new_cfg.restore_pins;
-    let clear_history = state.config.capture_history && !new_cfg.capture_history;
+    let clear_history = !new_cfg.capture_history
+        && (state.config.capture_history || ui::history::cleanup_pending());
     let theme = new_cfg.theme.clone();
     state.config = new_cfg;
     drop(state);
@@ -1114,11 +1145,8 @@ unsafe extern "system" fn controller_wnd_proc(
             });
             LRESULT(index.map_or(0, |i| i as isize + 1))
         }
-        WM_HOTKEYS_UPDATED => {
-            reload_config_and_hotkeys(hwnd, cell, "快捷键已保存并生效");
-            LRESULT(0)
-        }
         WM_DESTROY => {
+            ui::history::flush();
             tray::unregister_app_hotkeys(hwnd);
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.shutting_down.store(true, Ordering::Release);
@@ -1138,6 +1166,7 @@ unsafe extern "system" fn controller_wnd_proc(
 }
 
 fn main() {
+    diagnostics::install();
     // Wait for a replaced previous instance to exit and clean up any leftover `.old` binary
     // before acquiring the single-instance mutex.
     updater::cleanup_old_binary_and_wait_arg();
@@ -1228,6 +1257,11 @@ fn main() {
             }
         }
     }
+    if config_error.is_none() && !cfg.capture_history && ui::history::cleanup_pending() {
+        if let Err(err) = ui::history::clear() {
+            tray::show_balloon_tip(hwnd, "清除历史记录失败", &err);
+        }
+    }
     if let Some(err) = config_error {
         tray::show_balloon_tip(hwnd, "暂时使用默认配置", &err);
     }
@@ -1256,6 +1290,57 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "registers temporary Windows global shortcuts"]
+    fn hotkey_failure_restores_previous_bindings() {
+        unsafe {
+            let window = || {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND::default(),
+                    None,
+                    GetModuleHandleW(None).unwrap(),
+                    None,
+                )
+                .unwrap()
+            };
+            let owner = window();
+            let blocker = window();
+            let config = |a, b, c| AppConfig {
+                capture_hotkey: format!("Ctrl+Alt+Shift+F{a}"),
+                scroll_hotkey: format!("Ctrl+Alt+Shift+F{b}"),
+                pin_hotkey: format!("Ctrl+Alt+Shift+F{c}"),
+                ..Default::default()
+            };
+            let old = config(13, 14, 15);
+            let occupied = config(16, 17, 18);
+            tray::register_app_hotkeys(owner, &old).unwrap();
+            tray::register_app_hotkeys(blocker, &occupied).unwrap();
+            assert!(replace_hotkeys(owner, &old, &occupied, || panic!(
+                "must not persist a conflict"
+            ))
+            .is_err());
+            tray::unregister_app_hotkeys(blocker);
+            assert!(tray::register_app_hotkeys(blocker, &old).is_err());
+            tray::unregister_app_hotkeys(blocker);
+            assert!(replace_hotkeys(owner, &old, &occupied, || Err("disk full".into())).is_err());
+            tray::register_app_hotkeys(blocker, &occupied).unwrap();
+            tray::unregister_app_hotkeys(blocker);
+            assert!(tray::register_app_hotkeys(blocker, &old).is_err());
+            tray::unregister_app_hotkeys(blocker);
+            tray::unregister_app_hotkeys(owner);
+            DestroyWindow(blocker).unwrap();
+            DestroyWindow(owner).unwrap();
+        }
+    }
 
     #[test]
     fn repeated_capture_shortcut_cancels_pending_timer() {

@@ -344,10 +344,14 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
         1 => {
             c.card(43, 231);
             c.text(c.rect(155, 51, 326, 18), "全局与选区快捷键", 17, INK, false);
-            let cfg = c
-                .layer
-                .is_none()
-                .then(|| AppConfig::load().unwrap_or_default());
+            let hotkeys = INITIAL
+                .with(|cache| {
+                    cache
+                        .borrow()
+                        .get(&(hwnd.0 as usize))
+                        .map(|v| v.hotkeys.clone())
+                })
+                .unwrap_or_default();
             for (i, row) in super::super::hotkey_window::HOTKEY_ROWS.iter().enumerate() {
                 let x = 155 + ((i / 6) * 177) as i32;
                 let y = 75 + ((i % 6) * 26) as i32;
@@ -355,7 +359,7 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
                 c.rounded(c.rect(x + 92, y, 68, 18), FIELD, LINE, 6);
                 c.text(
                     c.rect(x + 92, y, 68, 18),
-                    cfg.as_ref().map_or("", |cfg| row.field.read_from(cfg)),
+                    hotkeys.get(i).map_or("", String::as_str),
                     13,
                     MUTED,
                     true,

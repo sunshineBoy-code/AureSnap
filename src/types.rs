@@ -310,14 +310,9 @@ impl CapturedImage {
             ));
         }
 
-        let mut rgba = Vec::with_capacity(self.bgra.len());
-        for px in self.bgra.as_chunks::<4>().0 {
-            rgba.push(px[2]); // R
-            rgba.push(px[1]); // G
-            rgba.push(px[0]); // B
-            rgba.push(px[3]); // A
-        }
-
+        use std::io::Write;
+        // Convert one scanline at a time instead of duplicating the whole capture.
+        let mut rgba = vec![0; self.stride()];
         let mut out = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
@@ -326,9 +321,18 @@ impl CapturedImage {
             let mut writer = encoder
                 .write_header()
                 .map_err(|e| format!("PNG header error: {e}"))?;
-            writer
-                .write_image_data(&rgba)
-                .map_err(|e| format!("PNG write error: {e}"))?;
+            let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+            for row in self.bgra.chunks_exact(self.stride()) {
+                rgba.copy_from_slice(row);
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                stream
+                    .write_all(&rgba)
+                    .map_err(|e| format!("PNG write error: {e}"))?;
+            }
+            stream.finish().map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())?;
         }
         Ok(out)
     }
@@ -384,22 +388,26 @@ impl CapturedImage {
         let info = reader
             .next_frame(&mut raw)
             .map_err(|e| format!("PNG decode frame error: {e}"))?;
-        let pixels = &raw[..info.buffer_size()];
-
+        raw.truncate(info.buffer_size());
+        if info.color_type == png::ColorType::Rgba {
+            for px in raw.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            return Ok(Self {
+                origin_x: 0,
+                origin_y: 0,
+                width: info.width,
+                height: info.height,
+                bgra: raw,
+            });
+        }
+        let pixels = &raw[..];
         let pixel_count = (info.width as usize)
             .checked_mul(info.height as usize)
             .ok_or_else(|| "decoded PNG dimensions overflow".to_string())?;
         let mut bgra = Vec::with_capacity(pixel_count * 4);
 
         match info.color_type {
-            png::ColorType::Rgba => {
-                for px in pixels.as_chunks::<4>().0 {
-                    bgra.push(px[2]); // B
-                    bgra.push(px[1]); // G
-                    bgra.push(px[0]); // R
-                    bgra.push(px[3]); // A
-                }
-            }
             png::ColorType::Rgb => {
                 for px in pixels.as_chunks::<3>().0 {
                     bgra.push(px[2]); // B
@@ -548,6 +556,18 @@ mod tests {
         assert_eq!(cropped.sample_pixel(1, 1), Some(ColorRgba::BLACK));
 
         assert!(img.crop(RectI::new(10, 10, 20, 20)).is_none());
+    }
+
+    #[test]
+    fn long_png_roundtrip_preserves_alpha_and_row_order() {
+        let mut image = make_test_image();
+        image.width = 113;
+        image.height = 17001;
+        image.bgra = (0..image.width * image.height * 4)
+            .map(|i| i.wrapping_mul(71) as u8)
+            .collect();
+        let restored = CapturedImage::decode_png(&image.encode_png().unwrap()).unwrap();
+        assert_eq!(restored.bgra, image.bgra);
     }
 
     #[test]
