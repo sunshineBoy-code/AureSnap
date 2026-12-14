@@ -729,6 +729,7 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
                 tray::show_balloon_tip(hwnd, "取色复制失败", &err);
             }
         }
+        OverlayAction::Ai(image) => ui::assistant::show(hwnd,image),
         OverlayAction::Ocr {
             image,
             auto_translate,

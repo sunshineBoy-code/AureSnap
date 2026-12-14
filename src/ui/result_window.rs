@@ -253,7 +253,7 @@ pub(crate) fn from_crlf(text: &str) -> String {
 ///
 /// - If the OCR text was edited since the last translation, auto-detects fresh from `source_text`.
 /// - If the previous translation of the same text failed, retries the same target language.
-/// - Otherwise toggles cleanly between `"zh-CN"` and `"en"`.
+/// - Other languages stay selected. Chinese and English toggle between `"zh-CN"` and `"en"`.
 pub(crate) fn next_toggle_target(
     last_target: Option<&str>,
     last_source: Option<&str>,
@@ -269,12 +269,9 @@ pub(crate) fn next_toggle_target(
 
     match last_target {
         None => translate::detect_target_lang(trimmed, configured_target),
-        Some(prev) if last_failed => match prev.to_ascii_lowercase().as_str() {
-            "en" => "en",
-            "ja" => "ja",
-            "ko" => "ko",
-            _ => "zh-CN",
-        },
+        Some(prev) if last_failed || !matches!(prev, "en" | "zh-CN") => {
+            translate::detect_target_lang(trimmed, prev)
+        }
         Some(prev) if prev.eq_ignore_ascii_case("en") => "zh-CN",
         Some(_) => "en",
     }
@@ -542,7 +539,10 @@ fn target_display_name(target_lang: &str) -> &'static str {
         "en" => "英文",
         "ja" => "日文",
         "ko" => "韩文",
-        _ => "中文",
+        _ => translate::TARGET_LANGUAGES
+            .iter()
+            .find(|(id, _)| *id == target_lang)
+            .map_or("中文", |(_, label)| *label),
     }
 }
 
@@ -1536,6 +1536,10 @@ mod tests {
 
     #[test]
     fn next_toggle_target_alternates_and_handles_edits_and_retries() {
+        assert_eq!(
+            next_toggle_target(Some("fr"), Some("Hi"), false, "Hi", "fr"),
+            "fr"
+        );
         // Initial translation (no prior source) auto-detects target language.
         assert_eq!(
             next_toggle_target(None, None, false, "Hello world", "auto"),
