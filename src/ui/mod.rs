@@ -5,3 +5,4 @@ pub mod history;
 pub mod hotkey_window;
 pub mod result_window;
 pub mod settings;
+pub(crate) mod theme;

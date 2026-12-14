@@ -136,7 +136,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let dc = BeginPaint(hwnd, &mut ps);
             let mut rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut rect);
-            let bg = BrushGuard(CreateSolidBrush(COLOR_BAR_BG));
+            let bg = BrushGuard(CreateSolidBrush(theme::color(theme::BG)));
             FillRect(dc, &rect, bg.0);
             if let Ok(st) = cell.try_borrow() {
                 if let Some(s) = &st.stitcher {
@@ -178,7 +178,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 let prev = SelectObject(dc, HGDIOBJ(st.font_btn.0 .0));
                 let _ = SetBkMode(dc, TRANSPARENT);
-                let _ = SetTextColor(dc, COLOR_TEXT_MAIN);
+                let _ = SetTextColor(dc, theme::color(theme::INK));
                 rect.top = rect.bottom - 26;
                 let mut label: Vec<_> = "双击复制".encode_utf16().collect();
                 DrawTextW(

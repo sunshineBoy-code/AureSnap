@@ -85,15 +85,7 @@ const COLOR_BORDER_ACTIVE: COLORREF = rgb(34, 211, 238); // #22D3EE cyan
 const COLOR_BORDER_PAUSED: COLORREF = rgb(245, 158, 11); // #F59E0B amber
 const COLOR_BORDER_DONE: COLORREF = rgb(16, 185, 129); // #10B981 emerald
 
-const COLOR_BAR_BG: COLORREF = rgb(15, 23, 42); // #0F172A
-const COLOR_BAR_BORDER: COLORREF = rgb(51, 65, 85); // #334155
-const COLOR_TEXT_MAIN: COLORREF = rgb(248, 250, 252); // #F8FAFC
-const COLOR_BTN_BG: COLORREF = rgb(30, 41, 59); // #1E293B
-const COLOR_BTN_BG_PRESSED: COLORREF = rgb(51, 65, 85); // #334155
-const COLOR_BTN_BORDER: COLORREF = rgb(71, 85, 105); // #475569
-const COLOR_BTN_PRIMARY_BG: COLORREF = rgb(14, 165, 233); // #0EA5E9
-const COLOR_BTN_PRIMARY_PRESSED: COLORREF = rgb(2, 132, 199); // #0284C7
-const COLOR_BTN_PRIMARY_BORDER: COLORREF = rgb(56, 189, 248); // #38BDF8
+use crate::ui::theme;
 const COLOR_BTN_CANCEL_BG: COLORREF = rgb(127, 29, 29); // #7F1D1D
 const COLOR_BTN_CANCEL_PRESSED: COLORREF = rgb(153, 27, 27); // #991B1B
 const COLOR_BTN_CANCEL_BORDER: COLORREF = rgb(185, 28, 28); // #B91C1C
@@ -1469,11 +1461,11 @@ unsafe fn paint_control_bar(hwnd: HWND, hdc: HDC, cell: &RefCell<ScrollControlle
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
 
-    // Fill dark slate background (#0F172A) with crisp 1px border.
-    let bg_brush = BrushGuard(CreateSolidBrush(COLOR_BAR_BG));
+    // Fill toolbar background with crisp 1px border.
+    let bg_brush = BrushGuard(CreateSolidBrush(theme::color(theme::BG)));
     let _ = FillRect(hdc, &rc, bg_brush.0);
 
-    let border_pen = PenGuard(CreatePen(PS_SOLID, 1, COLOR_BAR_BORDER));
+    let border_pen = PenGuard(CreatePen(PS_SOLID, 1, theme::color(theme::LINE)));
     let _pen_guard = SelectObjectGuard {
         dc: hdc,
         prev: SelectObject(hdc, HGDIOBJ(border_pen.0 .0)),
@@ -1510,7 +1502,7 @@ unsafe fn paint_control_bar(hwnd: HWND, hdc: HDC, cell: &RefCell<ScrollControlle
     };
 
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, COLOR_TEXT_MAIN);
+    let _ = SetTextColor(hdc, theme::color(theme::INK));
 
     let mut wide: Vec<u16> = status_text.encode_utf16().collect();
     let mut text_rc = RECT {
@@ -1570,11 +1562,11 @@ unsafe fn draw_bar_button(dis: &DRAWITEMSTRUCT, cell: &RefCell<ScrollController>
     let (fill_color, border_color) = match id {
         IDC_BTN_COPY => (
             if pressed {
-                COLOR_BTN_PRIMARY_PRESSED
+                theme::color(0x3931a8)
             } else {
-                COLOR_BTN_PRIMARY_BG
+                theme::color(theme::ACCENT)
             },
-            COLOR_BTN_PRIMARY_BORDER,
+            theme::color(theme::ACCENT),
         ),
         IDC_BTN_CANCEL => (
             if pressed {
@@ -1586,16 +1578,16 @@ unsafe fn draw_bar_button(dis: &DRAWITEMSTRUCT, cell: &RefCell<ScrollController>
         ),
         _ => (
             if pressed {
-                COLOR_BTN_BG_PRESSED
+                theme::color(theme::SELECTED)
             } else {
-                COLOR_BTN_BG
+                theme::color(theme::SURFACE)
             },
-            COLOR_BTN_BORDER,
+            theme::color(theme::LINE),
         ),
     };
 
     // Clear button background with bar background first so rounded corners stay crisp.
-    let bar_bg = BrushGuard(CreateSolidBrush(COLOR_BAR_BG));
+    let bar_bg = BrushGuard(CreateSolidBrush(theme::color(theme::BG)));
     let _ = FillRect(hdc, &dis.rcItem, bar_bg.0);
 
     let fill_brush = BrushGuard(CreateSolidBrush(fill_color));
@@ -1630,7 +1622,14 @@ unsafe fn draw_bar_button(dis: &DRAWITEMSTRUCT, cell: &RefCell<ScrollController>
     };
 
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, COLOR_TEXT_MAIN);
+    let _ = SetTextColor(
+        hdc,
+        if matches!(id, IDC_BTN_COPY | IDC_BTN_CANCEL) {
+            rgb(255, 255, 255)
+        } else {
+            theme::color(theme::INK)
+        },
+    );
 
     let mut wide: Vec<u16> = label.encode_utf16().collect();
     let mut text_rc = dis.rcItem;

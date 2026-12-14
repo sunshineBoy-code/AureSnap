@@ -220,7 +220,11 @@ unsafe fn refresh(hwnd: HWND, cell: &RefCell<History>) {
 unsafe fn draw(dis: &DRAWITEMSTRUCT, image: Option<&CapturedImage>) {
     let dc = dis.hDC;
     let r = dis.rcItem;
-    FillRect(dc, &r, HBRUSH(GetStockObject(WHITE_BRUSH).0));
+    FillRect(
+        dc,
+        &r,
+        super::theme::brush(dc, super::theme::SURFACE, super::theme::INK),
+    );
     if let Some(img) = image {
         let (w, h) = (img.width as i32, img.height as i32);
         let scale = ((r.right - r.left) as f64 / w as f64)
@@ -261,6 +265,11 @@ unsafe fn draw(dis: &DRAWITEMSTRUCT, image: Option<&CapturedImage>) {
 }
 
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if let Some(result) = super::theme::dialog(hwnd, msg, wp, lp, SIZE, controls)
+        .or_else(|| super::theme::auxiliary(hwnd, msg, wp, lp))
+    {
+        return result;
+    }
     if msg == WM_INITDIALOG {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);
     }
@@ -341,28 +350,31 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     1
 }
 
+const SIZE: (u16, u16) = (440, 282);
 fn template() -> Vec<u32> {
-    dialog_template("HG Prism · 截图历史", 440, 282, |add| {
-        add(
-            LIST,
-            0x83,
-            LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL.0 as i32 | WS_BORDER.0 as i32,
-            [12, 12, 143, 204],
-            "",
-        );
-        add(PREVIEW, 0x82, 13, [162, 12, 266, 204], "");
-        add(INFO, 0x82, 0, [12, 222, 416, 15], "");
-        for (id, x, label) in [
-            (COPY, 12, "复制"),
-            (PIN, 81, "贴图"),
-            (SAVE, 150, "另存为"),
-            (DELETE, 219, "删除"),
-            (CLEAR, 288, "清空历史"),
-            (2, 364, "关闭"),
-        ] {
-            add(id, 0x80, 0, [x, 247, 64, 22], label);
-        }
-    })
+    dialog_template("HG Prism · 截图历史", SIZE.0, SIZE.1, controls)
+}
+
+fn controls(add: &mut super::theme::AddControl<'_>) {
+    add(
+        LIST,
+        0x83,
+        LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL.0 as i32 | WS_BORDER.0 as i32,
+        [12, 12, 143, 204],
+        "",
+    );
+    add(PREVIEW, 0x82, 13, [162, 12, 266, 204], "");
+    add(INFO, 0x82, 0, [12, 222, 416, 15], "");
+    for (id, x, label) in [
+        (COPY, 12, "复制"),
+        (PIN, 81, "贴图"),
+        (SAVE, 150, "另存为"),
+        (DELETE, 219, "删除"),
+        (CLEAR, 288, "清空历史"),
+        (2, 364, "关闭"),
+    ] {
+        add(id, 0x80, BS_OWNERDRAW, [x, 247, 64, 22], label);
+    }
 }
 
 fn new_state(dir: PathBuf, cfg: &AppConfig) -> RefCell<History> {

@@ -27,6 +27,7 @@ pub struct AppConfig {
     pub undo_hotkey: String,
     pub redo_hotkey: String,
     pub auto_save: bool,
+    pub theme: String,
     pub capture_history: bool,
     pub restore_pins: bool,
     pub save_directory: String,
@@ -73,6 +74,7 @@ impl Default for AppConfig {
             undo_hotkey: "Ctrl+Z".to_string(),
             redo_hotkey: "Ctrl+Y".to_string(),
             auto_save: false,
+            theme: "system".into(),
             capture_history: false,
             restore_pins: false,
             save_directory: String::new(),
@@ -373,6 +375,7 @@ mod tests {
     #[test]
     fn default_config_values() {
         let cfg = AppConfig::default();
+        assert_eq!(cfg.theme, "system");
         assert_eq!(cfg.capture_hotkey, "F1");
         assert_eq!(cfg.scroll_hotkey, "F2");
         assert_eq!(cfg.pin_hotkey, "F3");

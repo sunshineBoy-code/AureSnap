@@ -5,6 +5,7 @@
 //! factory defaults, validate conflicts, persist to `config.toml`, and notify the
 //! main controller window to reload hotkeys immediately.
 
+use super::theme;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -12,12 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
-    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateFontW, DeleteObject, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL,
+    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -25,17 +26,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
+    WM_CTLCOLORBTN, WM_CTLCOLORLISTBOX, WM_DPICHANGED, WM_GETMINMAXINFO,
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
     GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HideCaret, IsIconic,
     IsWindow, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_CENTER, ES_READONLY, GWLP_ID, GWLP_USERDATA,
-    GWLP_WNDPROC, HMENU, IDC_ARROW, MB_ICONWARNING, MB_OK, SW_RESTORE, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DEADCHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN,
-    WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BS_OWNERDRAW, CS_HREDRAW,
+    CS_VREDRAW, ES_CENTER, ES_READONLY, GWLP_ID, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW,
+    MB_ICONWARNING, MB_OK, SW_RESTORE, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DEADCHAR, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
+    WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 use crate::config::{
@@ -62,14 +64,6 @@ const BN_CLICKED_CODE: usize = 0;
 /// Base logical window dimensions at 96 DPI.
 const BASE_WIDTH: i32 = 500;
 const BASE_HEIGHT: i32 = 596;
-
-/// Palette (COLORREF is 0x00BBGGRR).
-const COLOR_BG: COLORREF = COLORREF(0x00FA_F7F5); // RGB(245, 247, 250) light slate
-const COLOR_INPUT_BG: COLORREF = COLORREF(0x00FF_FFFF); // RGB(255, 255, 255) crisp white
-const COLOR_INPUT_FOCUS_BG: COLORREF = COLORREF(0x00FF_F4E8); // RGB(232, 244, 255) soft sky focus tint
-const COLOR_TEXT_PRIMARY: COLORREF = COLORREF(0x002A_170F); // RGB(15, 23, 42) deep slate
-const COLOR_TEXT_SECTION: COLORREF = COLORREF(0x00D8_4E1D); // RGB(29, 78, 216) crisp accent blue
-const COLOR_TEXT_MUTED: COLORREF = COLORREF(0x008B_7464); // RGB(100, 116, 139) muted slate
 
 /// Single-instance active window handle (0 when no settings window is open).
 static ACTIVE_WINDOW_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -404,9 +398,6 @@ struct HotkeyWindowState {
     body_font: HFONT,
     section_font: HFONT,
     hint_font: HFONT,
-    bg_brush: HBRUSH,
-    input_brush: HBRUSH,
-    input_focus_brush: HBRUSH,
 }
 
 impl Drop for HotkeyWindowState {
@@ -415,11 +406,6 @@ impl Drop for HotkeyWindowState {
             for font in [self.body_font, self.section_font, self.hint_font] {
                 if !font.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(font.0));
-                }
-            }
-            for brush in [self.bg_brush, self.input_brush, self.input_focus_brush] {
-                if !brush.is_invalid() {
-                    let _ = DeleteObject(HGDIOBJ(brush.0));
                 }
             }
         }
@@ -750,7 +736,12 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let (init_x, init_y) = centered_window_origin(BASE_WIDTH, BASE_HEIGHT);
-    let win_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let win_style = windows::Win32::UI::WindowsAndMessaging::WS_THICKFRAME
+        | WS_OVERLAPPED
+        | WS_CAPTION
+        | WS_SYSMENU
+        | WS_MINIMIZEBOX
+        | WS_CLIPCHILDREN;
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -786,9 +777,6 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
         }
     }
 
-    let bg_brush = unsafe { CreateSolidBrush(COLOR_BG) };
-    let input_brush = unsafe { CreateSolidBrush(COLOR_INPUT_BG) };
-    let input_focus_brush = unsafe { CreateSolidBrush(COLOR_INPUT_FOCUS_BG) };
     let body_font = create_ui_font(dpi, 14, FW_NORMAL.0 as i32);
     let section_font = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
     let hint_font = create_ui_font(dpi, 12, FW_NORMAL.0 as i32);
@@ -909,17 +897,17 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
         (
             IDC_BTN_RESET_ALL,
             w!("恢复全部默认"),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
         ),
         (
             IDC_BTN_SAVE,
             w!("保存并生效"),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
         ),
         (
             IDC_BTN_CANCEL,
             w!("取消"),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
         ),
     ];
 
@@ -967,13 +955,11 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
         body_font,
         section_font,
         hint_font,
-        bg_brush,
-        input_brush,
-        input_focus_brush,
     }));
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        theme::initialize(hwnd);
     }
 
     layout_controls(hwnd, children);
@@ -1017,51 +1003,80 @@ unsafe extern "system" fn hotkey_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_ERASEBKGND => {
-            let bg_brush = cell.try_borrow().ok().map(|st| st.bg_brush);
-            if let Some(brush) = bg_brush {
-                let hdc = HDC(wparam.0 as *mut c_void);
-                let mut rc = RECT::default();
-                if GetClientRect(hwnd, &mut rc).is_ok() {
-                    let _ = FillRect(hdc, &rc, brush);
-                    return LRESULT(1);
-                }
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+        windows::Win32::UI::WindowsAndMessaging::WM_DRAWITEM => LRESULT(
+            super::settings::paint::action(hwnd, lparam, IDC_BTN_SAVE as i32),
+        ),
+        theme::CHANGED => {
+            theme::apply(hwnd);
+            LRESULT(0)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
-            if let Ok(st) = cell.try_borrow() {
-                let hdc = HDC(wparam.0 as *mut c_void);
-                let ctrl = HWND(lparam.0 as *mut c_void);
-
-                // Read-only EDIT recorder boxes send WM_CTLCOLORSTATIC; style them as crisp inputs.
-                if st.children.inputs.contains(&ctrl) {
-                    let focused = st.focused_input == ctrl;
-                    let (bg_color, brush) = if focused {
-                        (COLOR_INPUT_FOCUS_BG, st.input_focus_brush)
-                    } else {
-                        (COLOR_INPUT_BG, st.input_brush)
-                    };
-                    SetTextColor(hdc, COLOR_TEXT_PRIMARY);
-                    SetBkColor(hdc, bg_color);
-                    return LRESULT(brush.0 as isize);
-                }
-
-                let text_color = if ctrl == st.children.global_header
-                    || ctrl == st.children.feature_header
-                {
-                    COLOR_TEXT_SECTION
-                } else if ctrl == st.children.hint_label {
-                    COLOR_TEXT_MUTED
-                } else {
-                    COLOR_TEXT_PRIMARY
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xffff) as u32;
+            let body = create_ui_font(dpi, 14, FW_NORMAL.0 as i32);
+            let heading = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
+            let hint = create_ui_font(dpi, 12, FW_NORMAL.0 as i32);
+            let (ch, old) = {
+                let Ok(mut st) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
                 };
-                SetTextColor(hdc, text_color);
-                SetBkMode(hdc, TRANSPARENT);
-                SetBkColor(hdc, COLOR_BG);
-                return LRESULT(st.bg_brush.0 as isize);
+                (
+                    st.children,
+                    [
+                        std::mem::replace(&mut st.body_font, body),
+                        std::mem::replace(&mut st.section_font, heading),
+                        std::mem::replace(&mut st.hint_font, hint),
+                    ],
+                )
+            };
+            for child in ch.inputs.iter().chain(&ch.labels).chain(&ch.buttons) {
+                apply_font(*child, body);
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            apply_font(ch.global_header, heading);
+            apply_font(ch.feature_header, heading);
+            apply_font(ch.hint_label, hint);
+            for font in old {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            theme::fit(hwnd, *(lparam.0 as *const RECT));
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            theme::minimum(hwnd, lparam, BASE_WIDTH, BASE_HEIGHT);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => {
+            let dc = HDC(wparam.0 as _);
+            FillRect(
+                dc,
+                &theme::bounds(hwnd),
+                theme::brush(dc, theme::BG, theme::INK),
+            );
+            LRESULT(1)
+        }
+        WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let dc = HDC(wparam.0 as _);
+            let ctrl = HWND(lparam.0 as _);
+            let Ok(st) = cell.try_borrow() else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            let ch = &st.children;
+            let (bg, ink) = if ch.inputs.contains(&ctrl) {
+                (
+                    if st.focused_input == ctrl {
+                        theme::SELECTED
+                    } else {
+                        theme::SURFACE
+                    },
+                    theme::INK,
+                )
+            } else if ctrl == ch.global_header || ctrl == ch.feature_header {
+                (theme::BG, theme::LINK)
+            } else if ctrl == ch.hint_label {
+                (theme::BG, theme::MUTED)
+            } else {
+                (theme::BG, theme::INK)
+            };
+            LRESULT(theme::brush(dc, bg, ink).0 as isize)
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {

@@ -1046,21 +1046,30 @@ unsafe fn draw_toolbar(
     state: &OverlayRenderState<'_>,
     screen_bounds: RectI,
 ) {
-    // Dark translucent rounded bar background.
+    use crate::ui::theme;
+    let tint = |value, alpha| {
+        let v = theme::rgb(value);
+        renderer.set_brush_color(ColorRgba::new(
+            (v >> 16) as u8,
+            (v >> 8) as u8,
+            v as u8,
+            alpha,
+        ));
+    };
     let bar_rr = D2D1_ROUNDED_RECT {
         rect: rect_i_to_d2d(toolbar.bounds),
         radiusX: 7.0,
         radiusY: 7.0,
     };
-    renderer.set_brush_rgba(0.11, 0.11, 0.13, 0.92);
+    tint(theme::SURFACE, 248);
     renderer.rt.FillRoundedRectangle(&bar_rr, &renderer.brush);
-    renderer.set_brush_rgba(1.0, 1.0, 1.0, 0.14);
+    tint(theme::LINE, 255);
     renderer
         .rt
         .DrawRoundedRectangle(&bar_rr, &renderer.brush, 1.0, None);
 
     // Subtle vertical separators between button groups.
-    renderer.set_brush_rgba(1.0, 1.0, 1.0, 0.16);
+    tint(theme::LINE, 255);
     let sep_top = toolbar.bounds.top as f32 + 8.0;
     let sep_bottom = toolbar.bounds.bottom as f32 - 8.0;
     for &sx in &toolbar.separators {
@@ -1105,10 +1114,10 @@ unsafe fn draw_toolbar(
                         radiusX: rad + 2.0,
                         radiusY: rad + 2.0,
                     };
-                    renderer.set_brush_color(ColorRgba::WHITE);
+                    tint(theme::INK, 255);
                     renderer.rt.DrawEllipse(&ring, &renderer.brush, 1.5, None);
-                } else if is_hovered || swatch == ColorRgba::BLACK {
-                    renderer.set_brush_rgba(1.0, 1.0, 1.0, if is_hovered { 0.8 } else { 0.35 });
+                } else if is_hovered || swatch == ColorRgba::BLACK || swatch == ColorRgba::WHITE {
+                    tint(theme::INK, if is_hovered { 204 } else { 90 });
                     renderer.rt.DrawEllipse(&ell, &renderer.brush, 1.0, None);
                 }
             }
@@ -1120,7 +1129,7 @@ unsafe fn draw_toolbar(
                         radiusX: 5.0,
                         radiusY: 5.0,
                     };
-                    renderer.set_brush_rgba(0.0, 0.48, 1.0, 0.88);
+                    tint(theme::ACCENT, 255);
                     renderer.rt.FillRoundedRectangle(&rr, &renderer.brush);
                 } else if is_hovered {
                     let rr = D2D1_ROUNDED_RECT {
@@ -1131,9 +1140,9 @@ unsafe fn draw_toolbar(
                     if btn.action == ToolbarAction::Close {
                         renderer.set_brush_rgba(0.92, 0.24, 0.22, 0.85);
                     } else if btn.action == ToolbarAction::Copy {
-                        renderer.set_brush_rgba(0.20, 0.78, 0.35, 0.82);
+                        renderer.set_brush_rgba(0.05, 0.49, 0.30, 1.0);
                     } else {
-                        renderer.set_brush_rgba(1.0, 1.0, 1.0, 0.14);
+                        tint(theme::LINE, 255);
                     }
                     renderer.rt.FillRoundedRectangle(&rr, &renderer.brush);
                 }
@@ -1144,10 +1153,15 @@ unsafe fn draw_toolbar(
                     ToolbarAction::Redo => state.doc.can_redo(),
                     _ => true,
                 };
-                if enabled {
-                    renderer.set_brush_rgba(0.95, 0.96, 0.98, 1.0);
+                if is_active
+                    || (is_hovered
+                        && matches!(btn.action, ToolbarAction::Close | ToolbarAction::Copy))
+                {
+                    renderer.set_brush_color(ColorRgba::WHITE);
+                } else if enabled {
+                    tint(theme::INK, 255);
                 } else {
-                    renderer.set_brush_rgba(1.0, 1.0, 1.0, 0.32);
+                    tint(theme::MUTED, 130);
                 }
 
                 draw_toolbar_icon(renderer, btn.action, r, cx, cy, state.active_stroke_width);

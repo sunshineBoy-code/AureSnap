@@ -21,6 +21,8 @@ const DELAYS: &[(&str, &str)] = &[
 const AUTO: i32 = 10;
 const DIRECTORY: i32 = 11;
 const BROWSE: i32 = 12;
+const THEME: i32 = 53;
+const THEMES: &[(&str, &str)] = &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")];
 const FORMAT: i32 = 13;
 const QUALITY: i32 = 14;
 const DELAY: i32 = 15;
@@ -74,7 +76,7 @@ const PAGES: [&str; 8] = [
     "关于 HG Prism",
 ];
 const EDIT_PAGES: [&[i32]; 8] = [
-    &[STARTUP, UPDATES, HISTORY, RESTORE],
+    &[STARTUP, UPDATES, HISTORY, RESTORE, THEME],
     &[HOTKEYS],
     &[
         AUTO, DIRECTORY, BROWSE, FORMAT, QUALITY, DELAY, FRAMES, INTERVAL,
@@ -123,17 +125,19 @@ const BUILTINS: &[(&str, &str)] = &[
     ("deepl", "DeepL API"),
 ];
 
-mod paint;
+pub(super) mod paint;
 
 // Standard DLGTEMPLATE and DLGITEMTEMPLATE use WORD strings and DWORD alignment.
 pub(super) fn dialog_template(
     title: &str,
     width: u16,
     height: u16,
-    controls: impl FnOnce(&mut dyn FnMut(i32, u16, i32, [u16; 4], &str)),
+    controls: impl FnOnce(&mut super::theme::AddControl<'_>),
 ) -> Vec<u32> {
     let style = WS_POPUP.0
         | WS_CLIPCHILDREN.0
+        | WS_THICKFRAME.0
+        | WS_MAXIMIZEBOX.0
         | WS_CAPTION.0
         | WS_SYSMENU.0
         | (DS_MODALFRAME | DS_CENTER | DS_SETFONT) as u32;
@@ -161,8 +165,14 @@ pub(super) fn dialog_template(
             words.push(0);
         }
         words[4] += 1;
-        let style =
-            WS_CHILD.0 | WS_VISIBLE.0 | flags as u32 | if id > 0 { WS_TABSTOP.0 } else { 0 };
+        let style = WS_CHILD.0
+            | WS_VISIBLE.0
+            | flags as u32
+            | if id > 0 && class != 0x82 {
+                WS_TABSTOP.0
+            } else {
+                0
+            };
         words.extend([style as u16, (style >> 16) as u16, 0, 0]);
         words.extend(rect);
         words.extend([id as u16, 0xffff, class]);
@@ -176,97 +186,106 @@ pub(super) fn dialog_template(
         .collect()
 }
 
+const SIZE: (u16, u16) = (534, 354);
 fn template() -> Vec<u32> {
-    dialog_template("HG Prism · 设置中心", 534, 354, |add| {
-        const BUTTON: u16 = 0x80;
-        const EDIT: u16 = 0x81;
-        for (i, name) in PAGES.iter().enumerate() {
-            add(
-                NAV + i as i32,
-                BUTTON,
-                BS_OWNERDRAW,
-                [6, 50 + i as u16 * 28 + if i >= 5 { 7 } else { 0 }, 112, 24],
-                name,
-            );
-        }
-        for (id, y, label) in [
-            (STARTUP, 62, "开机自动启动"),
-            (UPDATES, 95, "启动时检查更新"),
-            (HISTORY, 156, "记录截图历史（最近 30 张）"),
-            (RESTORE, 190, "下次启动时恢复退出前的贴图"),
-            (AUTO, 63, "复制或贴出截图时自动保存（含长截图）"),
-        ] {
-            add(id, BUTTON, BS_OWNERDRAW, [155, y, 345, 16], label);
-        }
+    dialog_template("HG Prism · 设置中心", SIZE.0, SIZE.1, controls)
+}
+
+fn controls(add: &mut super::theme::AddControl<'_>) {
+    const BUTTON: u16 = 0x80;
+    const EDIT: u16 = 0x81;
+    for (i, name) in PAGES.iter().enumerate() {
         add(
-            HOTKEYS,
+            NAV + i as i32,
             BUTTON,
             BS_OWNERDRAW,
-            [155, 243, 122, 21],
-            "保存并设置快捷键…",
+            [6, 50 + i as u16 * 28 + if i >= 5 { 7 } else { 0 }, 112, 24],
+            name,
         );
-        add(DIRECTORY, EDIT, ES_AUTOHSCROLL, [156, 87, 275, 14], "");
-        add(BROWSE, BUTTON, BS_OWNERDRAW, [441, 84, 59, 20], "浏览…");
-        for (id, y) in [(FORMAT, 115), (DELAY, 174), (TARGET, 54), (ENGINE, 128)] {
-            add(id, BUTTON, BS_OWNERDRAW, [359, y - 1, 141, 19], "");
-        }
-        for (id, y) in [
-            (QUALITY, 146),
-            (FRAMES, 227),
-            (INTERVAL, 259),
-            (COLOR, 61),
-            (STROKE, 94),
-            (FONT, 127),
-            (MOSAIC, 160),
-            (ZOOM, 61),
-            (OPACITY, 94),
-            (OCR, 130),
-        ] {
-            add(id, EDIT, ES_AUTOHSCROLL, [363, y, 133, 14], "");
-        }
-        for (id, x, label) in [
-            (LOCAL, 359, "本地识别"),
-            (VISION, 430, "自定义"),
-            (NETWORK, 359, "内置联网"),
-            (CUSTOM, 430, "自定义"),
-        ] {
-            add(id, BUTTON, BS_OWNERDRAW, [x, 86, 70, 20], label);
-        }
-        for (url, model, key, show, clear) in [
-            (OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR),
-            (TRANS_URL, TRANS_MODEL, TRANS_KEY, TRANS_SHOW, TRANS_CLEAR),
-        ] {
-            add(url, EDIT, ES_AUTOHSCROLL, [223, 157, 273, 14], "");
-            add(model, EDIT, ES_AUTOHSCROLL, [223, 188, 195, 14], "");
-            add(
-                key,
-                EDIT,
-                ES_AUTOHSCROLL | ES_PASSWORD,
-                [223, 219, 183, 14],
-                "",
-            );
-            add(show, BUTTON, BS_OWNERDRAW, [414, 216, 41, 20], "查看");
-            add(clear, BUTTON, BS_OWNERDRAW, [459, 216, 41, 20], "清除");
-        }
-        for id in [PROVIDER_OCR, PROVIDER_TRANS] {
-            add(id, BUTTON, BS_OWNERDRAW, [350, 128, 74, 19], "服务商预设");
-        }
-        for id in [MODELS_OCR, MODELS_TRANS] {
-            add(id, BUTTON, BS_OWNERDRAW, [430, 185, 70, 20], "获取模型");
-        }
-        for id in [TEST_OCR, TEST_TRANS] {
-            add(id, BUTTON, BS_OWNERDRAW, [430, 128, 70, 19], "测试连接");
-        }
+    }
+    for (id, y, label) in [
+        (STARTUP, 62, "开机自动启动"),
+        (UPDATES, 95, "启动时检查更新"),
+        (HISTORY, 156, "记录截图历史（最近 30 张）"),
+        (RESTORE, 190, "下次启动时恢复退出前的贴图"),
+        (AUTO, 63, "复制或贴出截图时自动保存（含长截图）"),
+    ] {
+        add(id, BUTTON, BS_OWNERDRAW, [155, y, 345, 16], label);
+    }
+    add(
+        HOTKEYS,
+        BUTTON,
+        BS_OWNERDRAW,
+        [155, 243, 122, 21],
+        "保存并设置快捷键…",
+    );
+    add(DIRECTORY, EDIT, ES_AUTOHSCROLL, [156, 87, 275, 14], "");
+    add(BROWSE, BUTTON, BS_OWNERDRAW, [441, 84, 59, 20], "浏览…");
+    for (id, y) in [
+        (THEME, 278),
+        (FORMAT, 115),
+        (DELAY, 174),
+        (TARGET, 54),
+        (ENGINE, 128),
+    ] {
+        add(id, BUTTON, BS_OWNERDRAW, [359, y - 1, 141, 19], "");
+    }
+    for (id, y) in [
+        (QUALITY, 146),
+        (FRAMES, 227),
+        (INTERVAL, 259),
+        (COLOR, 61),
+        (STROKE, 94),
+        (FONT, 127),
+        (MOSAIC, 160),
+        (ZOOM, 61),
+        (OPACITY, 94),
+        (OCR, 130),
+    ] {
+        add(id, EDIT, ES_AUTOHSCROLL, [363, y, 133, 14], "");
+    }
+    for (id, x, label) in [
+        (LOCAL, 359, "本地识别"),
+        (VISION, 430, "自定义"),
+        (NETWORK, 359, "内置联网"),
+        (CUSTOM, 430, "自定义"),
+    ] {
+        add(id, BUTTON, BS_OWNERDRAW, [x, 86, 70, 20], label);
+    }
+    for (url, model, key, show, clear) in [
+        (OCR_URL, OCR_MODEL, OCR_KEY, OCR_SHOW, OCR_CLEAR),
+        (TRANS_URL, TRANS_MODEL, TRANS_KEY, TRANS_SHOW, TRANS_CLEAR),
+    ] {
+        add(url, EDIT, ES_AUTOHSCROLL, [223, 157, 273, 14], "");
+        add(model, EDIT, ES_AUTOHSCROLL, [223, 188, 195, 14], "");
         add(
-            RESET,
-            BUTTON,
-            BS_OWNERDRAW,
-            [142, 324, 82, 20],
-            "恢复本页默认",
+            key,
+            EDIT,
+            ES_AUTOHSCROLL | ES_PASSWORD,
+            [223, 219, 183, 14],
+            "",
         );
-        add(2, BUTTON, BS_OWNERDRAW, [402, 324, 52, 20], "取消");
-        add(1, BUTTON, BS_OWNERDRAW, [461, 324, 55, 20], "保存");
-    })
+        add(show, BUTTON, BS_OWNERDRAW, [414, 216, 41, 20], "查看");
+        add(clear, BUTTON, BS_OWNERDRAW, [459, 216, 41, 20], "清除");
+    }
+    for id in [PROVIDER_OCR, PROVIDER_TRANS] {
+        add(id, BUTTON, BS_OWNERDRAW, [350, 128, 74, 19], "服务商预设");
+    }
+    for id in [MODELS_OCR, MODELS_TRANS] {
+        add(id, BUTTON, BS_OWNERDRAW, [430, 185, 70, 20], "获取模型");
+    }
+    for id in [TEST_OCR, TEST_TRANS] {
+        add(id, BUTTON, BS_OWNERDRAW, [430, 128, 70, 19], "测试连接");
+    }
+    add(
+        RESET,
+        BUTTON,
+        BS_OWNERDRAW,
+        [142, 324, 82, 20],
+        "恢复本页默认",
+    );
+    add(2, BUTTON, BS_OWNERDRAW, [402, 324, 52, 20], "取消");
+    add(1, BUTTON, BS_OWNERDRAW, [461, 324, 55, 20], "保存");
 }
 
 pub(super) fn set(hwnd: HWND, id: i32, value: impl ToString) {
@@ -356,6 +375,7 @@ fn populate_page(hwnd: HWND, c: &AppConfig, startup: bool, page: Option<usize>) 
     };
     for (id, values, current) in [
         (DELAY, DELAYS, delay.as_str()),
+        (THEME, THEMES, c.theme.as_str()),
         (FORMAT, FORMATS, format),
         (ENGINE, BUILTINS, c.translate_engine.as_str()),
         (TARGET, TARGET_LANGUAGES, c.translate_target_lang.as_str()),
@@ -393,6 +413,7 @@ fn selected(hwnd: HWND, id: i32, options: &[(&str, &str)]) -> String {
 
 unsafe fn pick(hwnd: HWND, id: i32) {
     let options = match id {
+        THEME => THEMES,
         FORMAT => FORMATS,
         DELAY => DELAYS,
         ENGINE => BUILTINS,
@@ -499,6 +520,7 @@ fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
                 })?
         };
     }
+    c.theme = selected(hwnd, THEME, THEMES);
     c.capture_history = checked(hwnd, HISTORY);
     c.restore_pins = checked(hwnd, RESTORE);
     c.auto_save = checked(hwnd, AUTO);
@@ -671,6 +693,9 @@ unsafe fn cancel(hwnd: HWND) {
 }
 
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if let Some(result) = super::theme::dialog(hwnd, msg, wp, lp, SIZE, controls) {
+        return result;
+    }
     match msg {
         WM_INITDIALOG => {
             populate(
@@ -735,7 +760,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     );
                     show_page(hwnd, state(hwnd) | DIRTY);
                 }
-                FORMAT | DELAY | ENGINE | TARGET => pick(hwnd, id),
+                THEME | FORMAT | DELAY | ENGINE | TARGET => pick(hwnd, id),
                 AUTO | UPDATES | STARTUP | HISTORY | RESTORE => {
                     set_checked(hwnd, id, !checked(hwnd, id));
                     dirty(hwnd);
@@ -849,6 +874,33 @@ mod tests {
             .unwrap()
         };
         assert_eq!(read_form(hwnd, cfg.clone()).unwrap(), cfg);
+        assert_eq!(text(hwnd, THEME), "跟随系统");
+        select(hwnd, THEME, 2, "深色");
+        assert_eq!(read_form(hwnd, cfg.clone()).unwrap().theme, "dark");
+        select(hwnd, THEME, 0, "跟随系统");
+        unsafe {
+            use windows::Win32::Foundation::RECT;
+            let mut sizes = Vec::new();
+            for (w, h) in [(960, 720), (1440, 1080), (960, 720)] {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE,
+                )
+                .unwrap();
+                let client = super::super::theme::bounds(hwnd);
+                let mut r = RECT::default();
+                GetWindowRect(GetDlgItem(hwnd, THEME).unwrap(), &mut r).unwrap();
+                sizes.push(r.right - r.left);
+                assert!((r.right - r.left - client.right * 141 / 534).abs() <= 1);
+            }
+            assert!(sizes[1] > sizes[0]);
+            assert_eq!(sizes[0], sizes[2]);
+        }
         let click = |id: i32| unsafe {
             SendMessageW(hwnd, WM_COMMAND, WPARAM(id as usize), LPARAM(0));
         };

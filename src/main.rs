@@ -878,8 +878,10 @@ fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>, succes
     }
     let clear_pins = state.config.restore_pins && !new_cfg.restore_pins;
     let clear_history = state.config.capture_history && !new_cfg.capture_history;
+    let theme = new_cfg.theme.clone();
     state.config = new_cfg;
     drop(state);
+    ui::theme::set(&theme);
     let mut cleanup_error = None;
     if clear_pins {
         cleanup_error = PinManager::clear_session().err();
@@ -979,6 +981,11 @@ unsafe extern "system" fn controller_wnd_proc(
     }
 
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE
+        | windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED => {
+            ui::theme::refresh();
+            LRESULT(0)
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == CAPTURE_TIMER => {
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, CAPTURE_TIMER);
             let pending = cell.try_borrow_mut().is_ok_and(|mut state| {
@@ -1158,6 +1165,7 @@ fn main() {
         }
     };
 
+    ui::theme::set(&cfg.theme);
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,

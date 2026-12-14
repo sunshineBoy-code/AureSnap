@@ -44,58 +44,79 @@ struct Session {
     profile: (String, String),
 }
 
+const SIZE: (u16, u16) = (400, 292);
 fn template() -> Vec<u32> {
-    dialog_template("HG Prism · 截图 AI", 400, 292, |add| {
-        const LABEL: u16 = 0x82;
-        const EDIT: u16 = 0x81;
-        const BUTTON: u16 = 0x80;
-        add(
-            -1,
-            LABEL,
-            0,
-            [14, 11, 372, 14],
-            "选区分析    ·    使用「文字识别」中的自定义视觉模型",
-        );
-        add(TABLE, BUTTON, 0, [14, 30, 92, 21], "识别表格 (TSV)");
-        add(FORMULA, BUTTON, 0, [112, 30, 98, 21], "识别公式 (LaTeX)");
-        add(CONFIGURE, BUTTON, 0, [216, 30, 76, 21], "模型设置");
-        add(CLEAR, BUTTON, 0, [298, 30, 88, 21], "清空对话");
-        add(
-            -1,
-            LABEL,
-            0,
-            [14, 59, 372, 14],
-            "向截图提问    ·    追问会附带最近三轮问答",
-        );
-        add(
-            QUESTION,
-            EDIT,
-            WS_BORDER.0 as i32 | ES_AUTOHSCROLL,
-            [14, 75, 293, 21],
-            "",
-        );
-        add(1, BUTTON, BS_DEFPUSHBUTTON, [313, 75, 73, 21], "发送问题");
-        add(
-            STATUS,
-            LABEL,
-            0x80,
-            [14, 103, 372, 16],
-            "选择识别操作或输入问题。确认前不会发送图片。",
-        );
-        add(
-            OUTPUT,
-            EDIT,
-            (WS_BORDER.0 | WS_VSCROLL.0 | WS_HSCROLL.0) as i32
-                | ES_MULTILINE
-                | ES_READONLY
-                | ES_AUTOHSCROLL
-                | ES_AUTOVSCROLL,
-            [14, 121, 372, 130],
-            "",
-        );
-        add(COPY, BUTTON, 0, [14, 260, 79, 21], "复制结果");
-        add(2, BUTTON, 0, [313, 260, 73, 21], "关闭");
-    })
+    dialog_template("HG Prism · 截图 AI", SIZE.0, SIZE.1, controls)
+}
+
+fn controls(add: &mut super::theme::AddControl<'_>) {
+    const LABEL: u16 = 0x82;
+    const EDIT: u16 = 0x81;
+    const BUTTON: u16 = 0x80;
+    add(
+        201,
+        LABEL,
+        0,
+        [14, 11, 372, 14],
+        "选区分析    ·    使用「文字识别」中的自定义视觉模型",
+    );
+    add(
+        TABLE,
+        BUTTON,
+        BS_OWNERDRAW,
+        [14, 30, 92, 21],
+        "识别表格 (TSV)",
+    );
+    add(
+        FORMULA,
+        BUTTON,
+        BS_OWNERDRAW,
+        [112, 30, 98, 21],
+        "识别公式 (LaTeX)",
+    );
+    add(
+        CONFIGURE,
+        BUTTON,
+        BS_OWNERDRAW,
+        [216, 30, 76, 21],
+        "模型设置",
+    );
+    add(CLEAR, BUTTON, BS_OWNERDRAW, [298, 30, 88, 21], "清空对话");
+    add(
+        202,
+        LABEL,
+        0,
+        [14, 59, 372, 14],
+        "向截图提问    ·    追问会附带最近三轮问答",
+    );
+    add(
+        QUESTION,
+        EDIT,
+        WS_BORDER.0 as i32 | ES_AUTOHSCROLL,
+        [14, 75, 293, 21],
+        "",
+    );
+    add(1, BUTTON, BS_OWNERDRAW, [313, 75, 73, 21], "发送问题");
+    add(
+        STATUS,
+        LABEL,
+        0x80,
+        [14, 103, 372, 16],
+        "选择识别操作或输入问题。确认前不会发送图片。",
+    );
+    add(
+        OUTPUT,
+        EDIT,
+        (WS_BORDER.0 | WS_VSCROLL.0 | WS_HSCROLL.0) as i32
+            | ES_MULTILINE
+            | ES_READONLY
+            | ES_AUTOHSCROLL
+            | ES_AUTOVSCROLL,
+        [14, 121, 372, 130],
+        "",
+    );
+    add(COPY, BUTTON, BS_OWNERDRAW, [14, 260, 79, 21], "复制结果");
+    add(2, BUTTON, BS_OWNERDRAW, [313, 260, 73, 21], "关闭");
 }
 
 unsafe fn enable(hwnd: HWND, id: i32, on: bool) {
@@ -221,6 +242,11 @@ unsafe fn poll(hwnd: HWND, cell: &RefCell<Session>) {
 }
 
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if let Some(result) = super::theme::dialog(hwnd, msg, wp, lp, SIZE, controls)
+        .or_else(|| super::theme::auxiliary(hwnd, msg, wp, lp))
+    {
+        return result;
+    }
     if msg == WM_INITDIALOG {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);
         enable(hwnd, COPY, false);
