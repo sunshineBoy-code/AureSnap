@@ -1259,7 +1259,7 @@ unsafe extern "system" fn result_wnd_proc(
                     if let Some((ocr_edit, ocr_label)) = handles {
                         let text = get_window_text_utf8(ocr_edit);
                         if !text.trim().is_empty() {
-                            let status = if clipboard::copy_text_to_clipboard(&text).is_ok() {
+                            let status = if clipboard::copy_text_to_clipboard(hwnd, &text).is_ok() {
                                 "识别原文 (OCR)  ✓ 已复制"
                             } else {
                                 "识别原文 (OCR)  复制失败，请重试"
@@ -1278,7 +1278,7 @@ unsafe extern "system" fn result_wnd_proc(
                         let text = get_window_text_utf8(trans_edit);
                         let trimmed = text.trim();
                         if !trimmed.is_empty() && trimmed != TRANSLATING_PLACEHOLDER {
-                            let status = if clipboard::copy_text_to_clipboard(trimmed).is_ok() {
+                            let status = if clipboard::copy_text_to_clipboard(hwnd, trimmed).is_ok() {
                                 "翻译结果  ✓ 已复制"
                             } else {
                                 "翻译结果  复制失败，请重试"

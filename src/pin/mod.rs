@@ -925,9 +925,9 @@ fn apply_click_through(hwnd: HWND, cell: &RefCell<PinWindowState>, enabled: bool
     }
 }
 
-fn pin_copy_to_clipboard(cell: &RefCell<PinWindowState>, text: Option<&str>) {
+fn pin_copy_to_clipboard(hwnd: HWND, cell: &RefCell<PinWindowState>, text: Option<&str>) {
     let (result, success) = if let Some(text) = text {
-        (clipboard::copy_text_to_clipboard(text), "已复制选中文字")
+        (clipboard::copy_text_to_clipboard(hwnd, text), "已复制选中文字")
     } else {
         let img = match cell.try_borrow() {
             Ok(state) => state.transformed_image(),
@@ -1125,7 +1125,7 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
     match cmd {
         IDM_PIN_COPY_SELECTED_TEXT => {
             if !selected_text.is_empty() {
-                pin_copy_to_clipboard(cell, Some(&selected_text));
+                pin_copy_to_clipboard(hwnd, cell, Some(&selected_text));
             }
         }
         IDM_PIN_TRANSLATE_SELECTED_TEXT => {
@@ -1149,7 +1149,7 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
             }
         }
         IDM_PIN_COPY => {
-            pin_copy_to_clipboard(cell, None);
+            pin_copy_to_clipboard(hwnd, cell, None);
         }
         IDM_PIN_SAVE => pin_save_as(hwnd, cell),
         IDM_PIN_OCR => pin_run_ocr(hwnd, cell, false),
@@ -1623,9 +1623,9 @@ unsafe extern "system" fn pin_wnd_proc(
                         && vk == 0x43);
                 if is_copy {
                     if !selected_text.is_empty() {
-                        pin_copy_to_clipboard(cell, Some(&selected_text));
+                        pin_copy_to_clipboard(hwnd, cell, Some(&selected_text));
                     } else {
-                        pin_copy_to_clipboard(cell, None);
+                        pin_copy_to_clipboard(hwnd, cell, None);
                     }
                     return LRESULT(0);
                 }

@@ -725,7 +725,7 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
             create_pin(hwnd, cell, image, screen_x, screen_y);
         }
         OverlayAction::CopyColor(color_text) => {
-            if let Err(err) = clipboard::copy_text_to_clipboard(&color_text) {
+            if let Err(err) = clipboard::copy_text_to_clipboard(hwnd, &color_text) {
                 tray::show_balloon_tip(hwnd, "取色复制失败", &err);
             }
         }

@@ -799,6 +799,30 @@ impl<'a> OverlayController<'a> {
         }
     }
 
+    fn try_copy_color(&mut self, vk_u32: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+        if self.editing_text || self.scroll_select_mode {
+            return false;
+        }
+        let spec = &self.config.copy_color_hotkey;
+        // Shift switches the magnifier format and may still be held when C is pressed.
+        let format_shift = self.selection.is_none() && shift && !ctrl && !alt
+            && config::matches_hotkey(spec, vk_u32, false, false, false);
+        if format_shift || config::matches_hotkey(spec, vk_u32, ctrl, shift, alt) {
+            let c = self
+                .screen
+                .sample_pixel(self.cursor.x, self.cursor.y)
+                .unwrap_or(ColorRgba::BLACK);
+            let text = if self.show_hex {
+                c.to_hex()
+            } else {
+                c.to_rgb_string()
+            };
+            self.finish(OverlayAction::CopyColor(text));
+            return true;
+        }
+        false
+    }
+
     fn on_key_down(&mut self, vk: VIRTUAL_KEY, lparam: LPARAM) -> bool {
         let is_repeat = (lparam.0 & (1 << 30)) != 0;
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
@@ -894,17 +918,7 @@ impl<'a> OverlayController<'a> {
             }
             return true;
         }
-        if config::matches_hotkey(&self.config.copy_color_hotkey, vk_u32, ctrl, shift, alt) {
-            let c = self
-                .screen
-                .sample_pixel(self.cursor.x, self.cursor.y)
-                .unwrap_or(ColorRgba::BLACK);
-            let text = if self.show_hex {
-                c.to_hex()
-            } else {
-                c.to_rgb_string()
-            };
-            self.finish(OverlayAction::CopyColor(text));
+        if self.try_copy_color(vk_u32, ctrl, shift, alt) {
             return true;
         }
 
@@ -1245,6 +1259,20 @@ fn run_overlay_internal(
             break;
         }
         unsafe {
+            // Recover the original key before TranslateMessage hands it to the IME.
+            if msg.hwnd == hwnd && msg.message == WM_KEYDOWN
+                && msg.wParam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_PROCESSKEY.0 as usize
+            {
+                let key = windows::Win32::UI::Input::Ime::ImmGetVirtualKey(hwnd);
+                if (*ctrl_ptr).borrow_mut().try_copy_color(
+                    key,
+                    GetKeyState(VK_CONTROL.0 as i32) < 0,
+                    GetKeyState(VK_SHIFT.0 as i32) < 0,
+                    GetKeyState(VK_MENU.0 as i32) < 0,
+                ) {
+                    continue;
+                }
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -1494,6 +1522,50 @@ fn resize_rect_clamped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_hover_color_without_selection() {
+        let cfg = AppConfig::default();
+        let screen = CapturedImage {
+            origin_x: -100,
+            origin_y: 10,
+            width: 1,
+            height: 1,
+            bgra: vec![56, 34, 12, 255],
+        };
+        let c = u32::from(b'C');
+        for (hex, shift, expected) in [
+            (true, false, "#0C2238"),
+            (false, false, "12, 34, 56"),
+            (false, true, "12, 34, 56"),
+        ] {
+            let mut overlay = OverlayController::new(
+                screen.clone(), WindowDetector::from_rects(vec![]), &cfg, false,
+            );
+            overlay.show_hex = hex;
+            assert!(overlay.selection.is_none());
+            assert!(!overlay.try_copy_color(c, true, shift, false));
+            assert!(overlay.try_copy_color(c, false, shift, false));
+            assert!(matches!(overlay.result, Some(OverlayAction::CopyColor(v)) if v == expected));
+        }
+    }
+
+    #[test]
+    fn color_copy_respects_custom_binding_and_edit_mode() {
+        let cfg = AppConfig { copy_color_hotkey: "Alt+C".into(), ..Default::default() };
+        let screen = CapturedImage {
+            origin_x: 0, origin_y: 0, width: 1, height: 1, bgra: vec![0; 4],
+        };
+        let mut overlay = OverlayController::new(
+            screen, WindowDetector::from_rects(vec![]), &cfg, false,
+        );
+        let c = u32::from(b'C');
+        assert!(!overlay.try_copy_color(c, false, false, false));
+        overlay.editing_text = true;
+        assert!(!overlay.try_copy_color(c, false, false, true));
+        overlay.editing_text = false;
+        assert!(overlay.try_copy_color(c, false, false, true));
+    }
 
     #[test]
     fn move_rect_clamped_preserves_size_at_edges() {
