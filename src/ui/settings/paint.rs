@@ -6,15 +6,15 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
-const INK: u32 = 0x1b2536;
-const MUTED: u32 = 0x606b7b;
-const BG: u32 = 0xf6f7f9;
-const SIDE: u32 = 0xe9edf3;
+const INK: u32 = 0x17213c;
+const MUTED: u32 = 0x586681;
+const BG: u32 = 0xf4f6fb;
+const SIDE: u32 = 0x161d38;
 const WHITE: u32 = 0xffffff;
-const LINE: u32 = 0xdde2eb;
-const BLUE: u32 = 0x087df4;
-const FIELD: u32 = 0xf1f3f7;
-const WARN: u32 = 0xc42b33;
+const LINE: u32 = 0xdfe5f0;
+const BLUE: u32 = 0x5146da;
+const FIELD: u32 = 0xf5f7fc;
+const WARN: u32 = 0xbb3548;
 fn color(rgb: u32) -> COLORREF {
     COLORREF(rgb.swap_bytes() >> 8)
 }
@@ -88,13 +88,45 @@ impl Canvas {
             let _ = DeleteObject(HGDIOBJ(font.0));
         }
     }
+    fn symbol(&self, mut r: RECT, code: u16, size: i32, ink: u32) {
+        unsafe {
+            let font = CreateFontW(
+                -(size * GetDpiForWindow(self.dialog) as i32 / 96),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as _,
+                OUT_DEFAULT_PRECIS.0 as _,
+                CLIP_DEFAULT_PRECIS.0 as _,
+                CLEARTYPE_QUALITY.0 as _,
+                0,
+                windows::core::w!("Segoe MDL2 Assets"),
+            );
+            let old = SelectObject(self.dc, HGDIOBJ(font.0));
+            let _ = SetBkMode(self.dc, TRANSPARENT);
+            SetTextColor(self.dc, color(ink));
+            DrawTextW(
+                self.dc,
+                &mut [code],
+                &mut r,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+    }
     fn label(&self, y: i32, label: &str) {
-        self.text(self.rect(155, y - 2, 192, 18), label, 14, INK, false);
+        self.text(self.rect(155, y - 2, 192, 18), label, 15, INK, false);
     }
     fn note(&self, y: i32, label: &str) {
         self.text(self.rect(154, y, 360, 16), label, 13, MUTED, false);
     }
     fn card(&self, y: i32, h: i32) {
+        self.rounded(self.rect(142, y + 1, 374, h), 0xe8edf6, 0xe8edf6, 16);
         self.rounded(self.rect(142, y, 374, h), WHITE, LINE, 16);
     }
     fn edit(&self, x: i32, y: i32, w: i32) {
@@ -143,18 +175,31 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
     let page = (flags & PAGE_MASK) as usize;
     c.fill(c.rect(0, 0, 534, 354), BG);
     c.fill(c.rect(0, 0, 124, 354), SIDE);
-    c.fill(c.rect(123, 0, 1, 354), LINE);
-    c.text(c.rect(12, 11, 103, 28), "设置中心", 19, INK, false);
-    c.icon(c.rect(11, 317, 23, 23));
-    c.text(c.rect(40, 314, 80, 16), "HG Prism", 17, INK, false);
+    c.icon(c.rect(12, 12, 23, 23));
+    c.text(c.rect(41, 9, 80, 16), "HG Prism", 19, WHITE, false);
+    c.text(c.rect(41, 24, 80, 12), "设置中心", 13, 0xb2bfdd, false);
+    for y in [42, 312] {
+        c.fill(c.rect(13, y, 98, 1), 0x2b3454);
+    }
     c.text(
-        c.rect(40, 331, 80, 13),
-        concat!("v", env!("CARGO_PKG_VERSION")),
+        c.rect(14, 322, 96, 16),
+        concat!("版本   ", env!("CARGO_PKG_VERSION")),
         13,
-        MUTED,
+        0xb2bfdd,
         false,
     );
-    c.text(c.rect(142, 10, 360, 26), PAGES[page], 23, INK, false);
+    let subtitle = [
+        "管理开机启动和版本更新",
+        "查看和修改全局及选区快捷键",
+        "设置保存位置、图片格式和滚动截图参数",
+        "设置画笔、文字和马赛克的默认样式",
+        "调整每次缩放和改变透明度的幅度",
+        "选择本地识别或支持图片输入的 AI 服务",
+        "选择目标语言，配置联网翻译或自定义模型",
+        "查看应用版本和开源许可",
+    ][page];
+    c.text(c.rect(143, 5, 365, 19), PAGES[page], 24, INK, false);
+    c.text(c.rect(144, 24, 365, 14), subtitle, 13, MUTED, false);
     match page {
         0 => {
             c.card(43, 83);
@@ -239,11 +284,13 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
                     c.label(y, title);
                     c.edit(223, y, if y == 219 { 183 } else { 273 });
                 }
+                c.rounded(c.rect(142, 252, 374, 19), 0xfff2e2, 0xfff2e2, 9);
+                c.symbol(c.rect(146, 252, 15, 19), 0xe72e, 14, 0x995218);
                 c.text(
-                    c.rect(153, 253, 363, 17),
+                    c.rect(164, 253, 349, 17),
                     "API Key 可留空。填写后明文保存在 config.toml，请勿分享该文件。",
                     13,
-                    WARN,
+                    0x88450e,
                     false,
                 );
                 c.note(
@@ -291,10 +338,12 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
             c.note(139, "MIT License   ·   HG Prism contributors");
         }
     }
+    c.fill(c.rect(124, 313, 410, 41), WHITE);
     c.fill(c.rect(124, 313, 410, 1), LINE);
     if flags & DIRTY != 0 {
+        c.rounded(c.rect(231, 332, 4, 3), 0xe58b23, 0xe58b23, 4);
         c.text(
-            c.rect(231, 324, 164, 20),
+            c.rect(238, 324, 164, 20),
             "有未保存的修改",
             13,
             MUTED,
@@ -324,59 +373,92 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
         CUSTOM => flags & TRANSLATOR != 0,
         _ => false,
     };
-    let bg = if dis.itemState.0 & ODS_SELECTED.0 != 0 {
-        0x1664be
+    let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    let footer = matches!(id, 1 | 2 | RESET);
+    let bg = if pressed {
+        0x3931a8
     } else if active {
         BLUE
     } else if nav {
         SIDE
-    } else if segment && !chosen {
+    } else if chosen {
+        0xeceaff
+    } else if segment {
         FIELD
     } else {
         WHITE
     };
-    c.fill(r, if nav { SIDE } else { BG });
-    c.rounded(
-        r,
-        bg,
-        if active || nav {
-            bg
-        } else if chosen {
-            BLUE
-        } else {
-            LINE
-        },
-        9,
-    );
-    let ink = if active || dis.itemState.0 & ODS_SELECTED.0 != 0 {
+    let ink = if active || pressed {
         WHITE
+    } else if nav {
+        0xd0d9f2
+    } else if chosen || id == RESET {
+        BLUE
     } else if matches!(id, OCR_CLEAR | TRANS_CLEAR) {
         WARN
-    } else if segment && !chosen {
+    } else if segment {
         MUTED
     } else {
         INK
     };
-    if nav {
+    c.fill(r, if nav { SIDE } else { WHITE });
+    let edge = if nav || active || pressed || id == RESET {
+        bg
+    } else if chosen {
+        0xb8b2fa
+    } else {
+        LINE
+    };
+    let toggle = matches!(id, STARTUP | UPDATES | AUTO);
+    if !toggle {
+        c.rounded(r, bg, edge, 11);
+    }
+    if toggle {
+        let on = checked(hwnd, id);
+        c.text(c.rect(0, 0, 310, 16), &text(hwnd, id), 15, INK, false);
+        let track = if pressed {
+            MUTED
+        } else if on {
+            BLUE
+        } else {
+            0xb2bdd1
+        };
+        c.rounded(c.rect(320, 2, 25, 12), track, track, 16);
+        c.rounded(
+            c.rect(if on { 333 } else { 322 }, 4, 10, 8),
+            WHITE,
+            WHITE,
+            12,
+        );
+    } else if nav {
         let i = (id - NAV) as usize;
-        let glyph = ["⚙", "⌨", "▣", "✎", "◆", "T", "译", "i"][i];
-        let accent = [
-            0x808ba0, 0x715ee8, 0x1785eb, 0xed9028, 0xe64e65, 0x0aa992, 0x965be2, 0x2998dc,
+        let glyph = [
+            0xe713, 0xe765, 0xe722, 0xe70f, 0xe718, 0xe8d2, 0xe8c1, 0xe946,
         ][i];
-        let icon = c.rect(6, 5, 14, 14);
-        c.rounded(icon, accent, accent, 5);
-        c.text(icon, glyph, 14, WHITE, true);
-        c.text(c.rect(26, 0, 84, 24), PAGES[i], 15, ink, false);
+        c.symbol(
+            c.rect(6, 0, 18, 24),
+            glyph,
+            18,
+            if active || pressed { WHITE } else { 0xa6b7e0 },
+        );
+        c.text(c.rect(30, 0, 81, 24), PAGES[i], 15, ink, false);
     } else if matches!(id, FORMAT | TARGET | DELAY | ENGINE) {
         c.text(c.rect(8, 0, 109, 19), &text(hwnd, id), 14, ink, false);
-        let chip = c.rect(124, 4, 12, 11);
-        c.rounded(chip, BLUE, BLUE, 5);
-        c.text(chip, "⌄", 15, WHITE, true);
+        c.symbol(
+            c.rect(121, 0, 15, 19),
+            0xe70d,
+            12,
+            if pressed { WHITE } else { MUTED },
+        );
     } else {
-        c.text(r, &text(hwnd, id), 14, ink, true);
+        c.text(r, &text(hwnd, id), if footer { 15 } else { 14 }, ink, true);
     }
-    if dis.itemState.0 & ODS_FOCUS.0 != 0 {
-        let _ = DrawFocusRect(dis.hDC, &r);
+    if dis.itemState.0 & ODS_FOCUS.0 != 0
+        && dis.itemState.0 & windows::Win32::UI::Controls::ODS_NOFOCUSRECT.0 == 0
+    {
+        let mut focus = r;
+        let _ = InflateRect(&mut focus, -4, -4);
+        let _ = DrawFocusRect(dis.hDC, &focus);
     }
     1
 }

@@ -150,7 +150,7 @@ fn template() -> Vec<u32> {
             NAV + i as i32,
             BUTTON,
             BS_OWNERDRAW,
-            [6, 48 + i as u16 * 27, 112, 24],
+            [6, 50 + i as u16 * 28 + if i >= 5 { 7 } else { 0 }, 112, 24],
             name,
         );
     }
@@ -159,7 +159,7 @@ fn template() -> Vec<u32> {
         (UPDATES, 95, "启动时检查更新"),
         (AUTO, 63, "复制或贴出截图时自动保存（含长截图）"),
     ] {
-        add(id, BUTTON, BS_AUTOCHECKBOX, [155, y, 315, 16], label);
+        add(id, BUTTON, BS_OWNERDRAW, [155, y, 345, 16], label);
     }
     add(
         HOTKEYS,
@@ -239,7 +239,17 @@ fn text(hwnd: HWND, id: i32) -> String {
         .to_string()
 }
 fn checked(hwnd: HWND, id: i32) -> bool {
-    unsafe { SendDlgItemMessageW(hwnd, id, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1 }
+    unsafe {
+        GetDlgItem(hwnd, id).is_ok_and(|button| GetWindowLongPtrW(button, GWLP_USERDATA) != 0)
+    }
+}
+fn set_checked(hwnd: HWND, id: i32, value: bool) {
+    unsafe {
+        if let Ok(button) = GetDlgItem(hwnd, id) {
+            SetWindowLongPtrW(button, GWLP_USERDATA, value as isize);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(button, None, false);
+        }
+    }
 }
 fn populate(hwnd: HWND, c: &AppConfig, startup: bool) {
     populate_page(hwnd, c, startup, None);
@@ -280,9 +290,7 @@ fn populate_page(hwnd: HWND, c: &AppConfig, startup: bool, page: Option<usize>) 
         if !include(id) {
             continue;
         }
-        unsafe {
-            SendDlgItemMessageW(hwnd, id, BM_SETCHECK, WPARAM(value as usize), LPARAM(0));
-        }
+        set_checked(hwnd, id, value);
     }
     field!(DIRECTORY, &c.save_directory);
     field!(QUALITY, c.jpeg_quality);
@@ -596,7 +604,10 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     show_page(hwnd, state(hwnd) | DIRTY);
                 }
                 FORMAT | DELAY | ENGINE | TARGET => pick(hwnd, id),
-                AUTO | UPDATES | STARTUP => dirty(hwnd),
+                AUTO | UPDATES | STARTUP => {
+                    set_checked(hwnd, id, !checked(hwnd, id));
+                    dirty(hwnd);
+                }
                 _ if (wp.0 >> 16) as u32 == EN_CHANGE => dirty(hwnd),
                 BROWSE => {
                     if let Err(err) = choose_directory(hwnd) {
@@ -694,6 +705,13 @@ mod tests {
         let click = |id: i32| unsafe {
             SendMessageW(hwnd, WM_COMMAND, WPARAM(id as usize), LPARAM(0));
         };
+        for id in [STARTUP, UPDATES, AUTO] {
+            let initial = checked(hwnd, id);
+            click(id);
+            assert_ne!(checked(hwnd, id), initial);
+            click(id);
+            assert_eq!(checked(hwnd, id), initial);
+        }
         click(NAV + 5);
         click(VISION);
         assert!(read_form(hwnd, cfg.clone()).is_err());
