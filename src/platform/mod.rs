@@ -8,7 +8,7 @@ pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
     write_atomic(path, bytes, true)
 }
 
-fn write_atomic(path: &std::path::Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
     use std::fs::{self, File};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};

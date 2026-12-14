@@ -43,8 +43,9 @@ pub struct ScrollStitcher {
     total_height: u32,
     canvas_bgra: Vec<u8>,
     prev_frame: Option<CapturedImage>,
-    // Only the replaced footer and previous viewport are needed to undo one append.
-    undo: Option<(CapturedImage, Vec<u8>, u32)>,
+    // Store viewports and replaced edge rows, never a copy of the whole canvas.
+    undo: std::collections::VecDeque<(CapturedImage, Vec<u8>, u32)>,
+    upward: bool,
     frame_count: usize,
 }
 
@@ -57,7 +58,7 @@ impl Default for ScrollStitcher {
 impl ScrollStitcher {
     pub const MAX_FRAMES: usize = 200;
     /// Default vertical height safety cap in pixels.
-    pub const DEFAULT_MAX_HEIGHT: u32 = 16_384;
+    pub const DEFAULT_MAX_HEIGHT: u32 = 65_535;
 
     /// Creates a new stitcher capped at `max_height` pixels (minimum 1).
     pub fn new(max_height: u32) -> Self {
@@ -69,8 +70,19 @@ impl ScrollStitcher {
             total_height: 0,
             canvas_bgra: Vec::new(),
             prev_frame: None,
-            undo: None,
+            undo: Default::default(),
+            upward: false,
             frame_count: 0,
+        }
+    }
+
+    pub(super) fn upward(&self) -> bool {
+        self.upward
+    }
+
+    pub(super) fn set_upward(&mut self, upward: bool) {
+        if self.frame_count <= 1 {
+            self.upward = upward;
         }
     }
 
@@ -85,6 +97,10 @@ impl ScrollStitcher {
 
         let Some(prev) = self.prev_frame.as_ref() else {
             let stride = frame.stride();
+            // Bound the final canvas even for a wide virtual desktop.
+            self.max_height = self
+                .max_height
+                .min(((256 * 1024 * 1024 / stride) as u32).max(frame.height));
             let take_rows = frame.height.min(self.max_height);
             let byte_len = stride.saturating_mul(take_rows as usize);
 
@@ -113,28 +129,62 @@ impl ScrollStitcher {
         let h = frame.height;
         let content_end = h.saturating_sub(sticky_bottom);
 
-        if let Some(dy) = find_best_shift(
-            prev,
-            &frame,
-            sticky_top,
-            sticky_bottom,
-            &coarse_cols,
-            &fine_cols,
-        ) {
+        let shift = |up: bool| {
+            let (a, b) = if up { (&frame, prev) } else { (prev, &frame) };
+            find_best_shift(a, b, sticky_top, sticky_bottom, &coarse_cols, &fine_cols)
+        };
+        // The first successful movement fixes the growing edge until fully undone.
+        let matched = shift(self.upward).map(|dy| (self.upward, dy)).or_else(|| {
+            if self.frame_count == 1 {
+                shift(!self.upward).map(|dy| (!self.upward, dy))
+            } else {
+                None
+            }
+        });
+        if let Some((up, dy)) = matched {
+            self.upward = up;
             let remaining = self.max_height.saturating_sub(self.total_height);
             if remaining == 0 {
                 return StitchOutcome::Unchanged;
             }
 
             let added_dy = dy.min(remaining);
-            let new_content_start = content_end.saturating_sub(dy);
-            let footer_bytes = sticky_bottom.min(self.total_height) as usize * frame.stride();
-            let footer = self.canvas_bgra[self.canvas_bgra.len() - footer_bytes..].to_vec();
-            self.undo = self
-                .prev_frame
-                .take()
-                .map(|old| (old, footer, self.total_height));
-            self.append_with_footer(&frame, new_content_start, added_dy, sticky_bottom);
+            let stride = frame.stride();
+            let edge_len = if up { sticky_top } else { sticky_bottom } as usize * stride;
+            let edge = if up {
+                &self.canvas_bgra[..edge_len]
+            } else {
+                &self.canvas_bgra[self.canvas_bgra.len() - edge_len..]
+            };
+            let cost = prev.bgra.len() + edge_len;
+            let mut used = self
+                .undo
+                .iter()
+                .map(|(frame, edge, _)| frame.bgra.len() + edge.len())
+                .sum::<usize>();
+            while self.undo.len() >= 20 || used + cost > 96 * 1024 * 1024 {
+                let Some((frame, edge, _)) = self.undo.pop_front() else {
+                    break;
+                };
+                used -= frame.bgra.len() + edge.len();
+            }
+            if let Some(old) = self.prev_frame.take() {
+                self.undo.push_back((old, edge.to_vec(), self.total_height));
+            }
+            if up {
+                let added = added_dy as usize * stride;
+                let end = edge_len + dy as usize * stride;
+                let old_len = self.canvas_bgra.len();
+                self.canvas_bgra.resize(old_len + added, 0);
+                self.canvas_bgra
+                    .copy_within(edge_len..old_len, edge_len + added);
+                self.canvas_bgra[..edge_len].copy_from_slice(&frame.bgra[..edge_len]);
+                self.canvas_bgra[edge_len..edge_len + added]
+                    .copy_from_slice(&frame.bgra[end - added..end]);
+                self.total_height += added_dy;
+            } else {
+                self.append_with_footer(&frame, content_end - dy, added_dy, sticky_bottom);
+            }
             self.prev_frame = Some(frame);
             self.frame_count += 1;
             return StitchOutcome::Appended {
@@ -154,16 +204,23 @@ impl ScrollStitcher {
     }
 
     pub(super) fn can_undo(&self) -> bool {
-        self.undo.is_some()
+        !self.undo.is_empty()
     }
 
     pub(super) fn undo_last(&mut self) -> bool {
-        let Some((previous, footer, height)) = self.undo.take() else {
+        let Some((previous, edge, height)) = self.undo.pop_back() else {
             return false;
         };
-        self.canvas_bgra
-            .truncate(previous.stride() * height as usize - footer.len());
-        self.canvas_bgra.extend(footer);
+        let size = previous.stride() * height as usize;
+        if self.upward {
+            let offset = self.canvas_bgra.len() - size;
+            self.canvas_bgra.copy_within(offset.., 0);
+            self.canvas_bgra.truncate(size);
+            self.canvas_bgra[..edge.len()].copy_from_slice(&edge);
+        } else {
+            self.canvas_bgra.truncate(size - edge.len());
+            self.canvas_bgra.extend(edge);
+        }
         self.prev_frame = Some(previous);
         self.total_height = height;
         self.frame_count -= 1;
@@ -721,6 +778,10 @@ mod tests {
             }
         };
 
+        let mut up = ScrollStitcher::default();
+        for y in [165, 125, 50, 0] {
+            up.push_frame(build_frame(y));
+        }
         let mut stitcher = ScrollStitcher::new(16_384);
         assert_eq!(stitcher.push_frame(build_frame(0)), StitchOutcome::FirstFrame);
         assert_eq!(
@@ -748,6 +809,7 @@ mod tests {
         assert!(stitcher.undo_last());
         assert_eq!(stitcher.dimensions(), (width,viewport_h+125));
         assert!(matches!(stitcher.push_frame(build_frame(165)),StitchOutcome::Appended{dy:40,..}));
+        assert_eq!(up.pixels(),stitcher.pixels());
         let expected_total_h = header_h + content_view_h + 165 + footer_h;
         let stitched = stitcher.into_image().expect("stitched sticky image");
         assert_eq!(stitched.height, expected_total_h);
@@ -842,9 +904,48 @@ mod tests {
         assert!(s.undo_last());
         assert_eq!(s.pixels(), saved);
         assert_eq!(s.dimensions(), (96, 51));
+        assert!(s.undo_last());
+        assert_eq!(s.pixels(), frame(0).bgra);
         assert!(!s.undo_last());
+        s.push_frame(frame(3));
         assert!(matches!(s.push_frame(frame(12)), StitchOutcome::Appended { dy: 9, .. }));
         assert_eq!(s.pixels(), slice_frame(&doc,96,0,60,0,0).bgra);
+    }
+
+    #[test]
+    fn undo_depth_is_bounded_and_height_can_exceed_legacy_limit() {
+        let doc = make_textured_doc(96, 19000, 1);
+        let mut s = ScrollStitcher::default();
+        for i in 0..26 {
+            s.push_frame(slice_frame(&doc, 96, i * 700, 1200, 0, 0));
+        }
+        assert_eq!(s.dimensions(), (96, 18700));
+        assert_eq!(s.pixels(), slice_frame(&doc, 96, 0, 18700, 0, 0).bgra);
+        for _ in 0..20 {
+            assert!(s.undo_last());
+        }
+        assert!(!s.undo_last());
+        assert_eq!(s.dimensions(), (96, 4700));
+    }
+
+    #[test]
+    fn upward_and_repeated_undo_preserve_exact_rows() {
+        let doc = make_textured_doc(180, 500, 8);
+        let frame = |y| slice_frame(&doc, 180, y, 120, 0, 0);
+        let mut s = ScrollStitcher::default();
+        for y in [180, 130, 80, 30] {
+            s.push_frame(frame(y));
+        }
+        assert!(s.upward());
+        for y in [30, 80, 130] {
+            assert_eq!(s.pixels(), slice_frame(&doc, 180, y, 300 - y, 0, 0).bgra);
+            assert!(s.undo_last());
+        }
+        assert_eq!(s.pixels(), frame(180).bgra);
+        assert!(!s.undo_last());
+        s.set_upward(false);
+        s.push_frame(frame(230));
+        assert_eq!(s.pixels(), slice_frame(&doc, 180, 180, 170, 0, 0).bgra);
     }
 
     #[test]

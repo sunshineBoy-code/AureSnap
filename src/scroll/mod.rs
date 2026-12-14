@@ -58,7 +58,8 @@ const BAR_WINDOW_CLASS: PCWSTR = w!("JietuScrollBarClass");
 /// never captures the indicator border.
 pub(crate) const BORDER_THICKNESS: i32 = 3;
 
-const BAR_WIDTH: i32 = 576;
+const BAR_WIDTH: i32 = 648;
+const IDC_DIRECTION: u16 = 3007;
 const BAR_HEIGHT: i32 = 76;
 const BAR_GAP: i32 = 10;
 
@@ -418,10 +419,10 @@ fn format_status_text(
                 )
             }
         }
-        ScrollMode::Undone => "已撤销 · 请回滚到预览末尾附近，按空格恢复手动拼接".into(),
+        ScrollMode::Undone => "已撤销 · 可继续撤销，回滚到拼接处按空格恢复".into(),
         ScrollMode::CaptureFailed => "截图失败，已暂停 · 按空格重试".into(),
         ScrollMode::NoOverlap => "拼接已暂停 · 请缓慢回滚至重叠位置，匹配后自动恢复".into(),
-        ScrollMode::HeightLimit => format!("已达高度上限（{} 像素），请保存后分段截图", dims.1),
+        ScrollMode::HeightLimit => format!("已达高度上限（{} 像素），请保存或分段导出", dims.1),
         ScrollMode::ReachedBottom => {
             if reached_max_frames {
                 format!(
@@ -430,7 +431,7 @@ fn format_status_text(
                 )
             } else {
                 format!(
-                    "已到达底部 · {} 帧 · {}×{} · 请选择复制/保存/贴图",
+                    "已到达边界 · {} 帧 · {}×{} · 请选择复制/保存/贴图",
                     frame_count, dims.0, dims.1
                 )
             }
@@ -518,7 +519,15 @@ impl ScrollController {
         if self.mode == ScrollMode::Manual && !self.pointer_active {
             return format!("手动滚动 · 按 Enter 复制 · {} 帧 · {}×{}", frames, dims.0, dims.1);
         }
-        format_status_text(self.mode, frames, dims, self.reached_max_frames)
+        let dir = if self.stitcher.as_ref().is_some_and(ScrollStitcher::upward) {
+            "向上"
+        } else {
+            "向下"
+        };
+        format!(
+            "{dir} · {}",
+            format_status_text(self.mode, frames, dims, self.reached_max_frames)
+        )
     }
 
     fn pause_button_label(&self) -> &'static str {
@@ -871,6 +880,7 @@ fn create_ui_font(height_px: i32, weight: i32) -> FontGuard {
 fn create_bar_buttons(bar_hwnd: HWND, hinstance: HINSTANCE) -> HWND {
     let specs = [
         (IDC_BTN_PAUSE_RESUME, "自动 (空格)", 98),
+        (IDC_DIRECTION, "向下", 66),
         (IDC_BTN_UNDO, "撤销", 58),
         (IDC_BTN_COPY, "复制 (Enter)", 94),
         (IDC_BTN_SAVE, "保存 (Ctrl+S)", 96),
@@ -1003,7 +1013,7 @@ fn is_cursor_over_window(hwnd: HWND) -> bool {
     pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
 }
 
-fn synthesize_wheel_down_in_region(region: RectI) {
+fn synthesize_wheel_in_region(region: RectI, up: bool) {
     let mut pt = POINT::default();
     let cursor_inside_region =
         unsafe { GetCursorPos(&mut pt).is_ok() } && region.contains(pt.x, pt.y);
@@ -1018,11 +1028,17 @@ fn synthesize_wheel_down_in_region(region: RectI) {
         }
     }
 
-    pointer::send(-pointer::step_size(region.height()));
+    let step = pointer::step_size(region.height());
+    pointer::send(if up { step } else { -step });
 }
 
 fn refresh_undo(bar: HWND) {
     unsafe {
+        if let Ok(button) =
+            windows::Win32::UI::WindowsAndMessaging::GetDlgItem(bar, IDC_DIRECTION as i32)
+        {
+            let _ = InvalidateRect(button, None, false);
+        }
         if let Ok(btn) =
             windows::Win32::UI::WindowsAndMessaging::GetDlgItem(bar, IDC_BTN_UNDO as i32)
         {
@@ -1148,7 +1164,12 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
     }
 
     if should_scroll {
-        synthesize_wheel_down_in_region(region);
+        let up = cell
+            .borrow()
+            .stitcher
+            .as_ref()
+            .is_some_and(ScrollStitcher::upward);
+        synthesize_wheel_in_region(region, up);
     }
 }
 
@@ -1306,6 +1327,11 @@ unsafe extern "system" fn bar_wnd_proc(
         }
         pointer::STEP => {
             if let Ok(mut st) = cell.try_borrow_mut() {
+                if st.mode == ScrollMode::Manual {
+                    if let Some(s) = st.stitcher.as_mut() {
+                        s.set_upward(wparam.0 != 0);
+                    }
+                }
                 if st.stitcher.as_ref().is_some_and(|s| s.frame_count() > 0) {
                     st.manual_ticks = 0;
                 }
@@ -1335,6 +1361,15 @@ unsafe extern "system" fn bar_wnd_proc(
         WM_COMMAND => {
             let cmd = (wparam.0 & 0xFFFF) as u16;
             match cmd {
+                IDC_DIRECTION => {
+                    if let Ok(mut st) = cell.try_borrow_mut() {
+                        if let Some(s) = st.stitcher.as_mut() {
+                            s.set_upward(!s.upward());
+                        }
+                    }
+                    refresh_undo(hwnd);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 IDC_BTN_UNDO => {
                     let update = cell.try_borrow_mut().ok().and_then(|mut st| {
                         if !st.stitcher.as_mut()?.undo_last() {
@@ -1505,6 +1540,17 @@ unsafe fn draw_bar_button(dis: &DRAWITEMSTRUCT, cell: &RefCell<ScrollController>
         Ok(st) => {
             let lbl = match id {
                 IDC_BTN_PAUSE_RESUME => st.pause_button_label(),
+                IDC_DIRECTION => match st.stitcher.as_ref() {
+                    Some(s) if s.frame_count() > 1 => {
+                        if s.upward() {
+                            "↑ 已锁定"
+                        } else {
+                            "↓ 已锁定"
+                        }
+                    }
+                    Some(s) if s.upward() => "↑ 向上",
+                    _ => "↓ 向下",
+                },
                 IDC_BTN_UNDO => if st.stitcher.as_ref().is_some_and(ScrollStitcher::can_undo) {
                     "撤销"
                 } else {
@@ -1668,7 +1714,7 @@ mod tests {
         assert!(paused.contains("在选区内滚动") && paused.contains("5 帧"));
 
         let bottom = format_status_text(ScrollMode::ReachedBottom, 8, (800, 4200), false);
-        assert!(bottom.contains("已到达底部"));
+        assert!(bottom.contains("已到达边界"));
 
         let capped = format_status_text(ScrollMode::ReachedBottom, 30, (800, 10000), true);
         assert!(capped.contains("已达最大帧数"));

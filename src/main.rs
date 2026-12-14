@@ -575,19 +575,23 @@ fn dispatch_scroll_action(
     match result {
         Ok(ScrollCaptureAction::Cancelled) => {}
         Ok(ScrollCaptureAction::CopyToClipboard(img)) => {
+            ui::history::record(hwnd, &img, cfg);
             tray::auto_save(hwnd, &img, cfg);
             if let Err(err) = clipboard::copy_image_to_clipboard(&img) {
                 tray::show_balloon_tip(hwnd, "图片复制失败", &err);
             }
         }
         Ok(ScrollCaptureAction::SaveToFile(img)) => {
-            tray::save_with_retry(hwnd, &img, &cfg.default_save_format, cfg.jpeg_quality);
+            if tray::save_with_retry(hwnd, &img, &cfg.default_save_format, cfg.jpeg_quality) {
+                ui::history::record(hwnd, &img, cfg);
+            }
         }
         Ok(ScrollCaptureAction::PinToScreen {
             image,
             screen_x,
             screen_y,
         }) => {
+            ui::history::record(hwnd, &image, cfg);
             tray::auto_save(hwnd, &image, cfg);
             create_pin(hwnd, cell, image, screen_x, screen_y);
         }
@@ -708,19 +712,23 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
     match action {
         OverlayAction::Cancelled => {}
         OverlayAction::CopyToClipboard(img) => {
+            ui::history::record(hwnd, &img, &cfg);
             tray::auto_save(hwnd, &img, &cfg);
             if let Err(err) = clipboard::copy_image_to_clipboard(&img) {
                 tray::show_balloon_tip(hwnd, "图片复制失败", &err);
             }
         }
         OverlayAction::SaveToFile(img) => {
-            tray::save_with_retry(hwnd, &img, &cfg.default_save_format, cfg.jpeg_quality);
+            if tray::save_with_retry(hwnd, &img, &cfg.default_save_format, cfg.jpeg_quality) {
+                ui::history::record(hwnd, &img, &cfg);
+            }
         }
         OverlayAction::PinToScreen {
             image,
             screen_x,
             screen_y,
         } => {
+            ui::history::record(hwnd, &image, &cfg);
             tray::auto_save(hwnd, &image, &cfg);
             create_pin(hwnd, cell, image, screen_x, screen_y);
         }
@@ -750,6 +758,21 @@ fn create_pin(
     x: i32,
     y: i32,
 ) {
+    // Avoid exceeding the Direct2D bitmap height on very long captures.
+    if img.height > 16_384 {
+        for (i, top) in (0..img.height).step_by(8192).enumerate() {
+            if let Some(part) = img.crop(types::RectI::new(
+                0,
+                top as i32,
+                img.width as i32,
+                (top + 8192).min(img.height) as i32,
+            )) {
+                let offset = 20 * i as i32;
+                create_pin(hwnd, cell, part, x + offset, y + offset);
+            }
+        }
+        return;
+    }
     let result = match cell.try_borrow_mut() {
         Ok(mut state) => {
             let st = &mut *state;
@@ -853,8 +876,24 @@ fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>, succes
         tray::show_balloon_tip(hwnd, "配置未生效", &message);
         return;
     }
+    let clear_pins = state.config.restore_pins && !new_cfg.restore_pins;
+    let clear_history = state.config.capture_history && !new_cfg.capture_history;
     state.config = new_cfg;
     drop(state);
+    let mut cleanup_error = None;
+    if clear_pins {
+        cleanup_error = PinManager::clear_session().err();
+    }
+    if clear_history {
+        if let Err(e) = ui::history::clear() {
+            tray::show_balloon_tip(hwnd, "清除历史记录失败", &e);
+            return;
+        }
+    }
+    if let Some(err) = cleanup_error {
+        tray::show_balloon_tip(hwnd, "清除贴图记录失败", &err);
+        return;
+    }
     tray::show_balloon_tip(hwnd, "HG Prism", success_msg);
 }
 
@@ -984,6 +1023,18 @@ unsafe extern "system" fn controller_wnd_proc(
         WM_COMMAND => {
             let cmd = (wparam.0 & 0xFFFF) as u32;
             match cmd {
+                tray::IDM_HISTORY => {
+                    let cfg = cell
+                        .try_borrow()
+                        .ok()
+                        .filter(|s| !s.in_capture)
+                        .map(|s| s.config.clone());
+                    if let Some(cfg) = cfg {
+                        if let Some(img) = ui::history::show(hwnd, &cfg) {
+                            pin_at_cursor(hwnd, cell, Ok(img));
+                        }
+                    }
+                }
                 IDM_CAPTURE => trigger_capture(hwnd, cell),
                 IDM_SCROLL_CAPTURE => trigger_scroll_capture(hwnd, cell),
                 IDM_PIN_CLIPBOARD => pin_at_cursor(hwnd, cell, clipboard_pin_image()),
@@ -1064,6 +1115,11 @@ unsafe extern "system" fn controller_wnd_proc(
             tray::unregister_app_hotkeys(hwnd);
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.shutting_down.store(true, Ordering::Release);
+                if state.config.restore_pins {
+                    if let Err(e) = state.pin_manager.save_session() {
+                        tray::show_balloon_tip(hwnd, "贴图恢复记录未完整保存", &e);
+                    }
+                }
                 state.pin_manager.close_all();
                 state.tray = None;
             }
@@ -1166,6 +1222,13 @@ fn main() {
     }
     if let Some(err) = config_error {
         tray::show_balloon_tip(hwnd, "暂时使用默认配置", &err);
+    }
+    if cfg.restore_pins {
+        if let Some(Err(e)) = with_controller_state(hwnd, |cell| {
+            cell.borrow_mut().pin_manager.restore_session(&cfg)
+        }) {
+            tray::show_balloon_tip(hwnd, "恢复贴图失败", &e);
+        }
     }
     register_hotkeys_with_feedback(hwnd, &cfg);
 

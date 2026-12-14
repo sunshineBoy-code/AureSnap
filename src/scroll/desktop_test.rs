@@ -6,6 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_MOUSEWHEEL};
 const TEST_POINT: isize = (148 << 16) | 148;
 
 thread_local! {
+    static UP: Cell<bool> = const {Cell::new(false)};
     static TICK: Cell<u32> = const {Cell::new(0)};
     static OFFSET: Cell<i32> = const {Cell::new(0)};
 }
@@ -19,7 +20,7 @@ unsafe extern "system" fn test_window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let _ = PostMessageW(
                     hwnd,
                     WM_MOUSEWHEEL,
-                    WPARAM(((-120i16) as u16 as usize) << 16),
+                    WPARAM(((if UP.get() { 120i16 } else { -120i16 }) as u16 as usize) << 16),
                     LPARAM(TEST_POINT),
                 );
             }
@@ -31,8 +32,8 @@ unsafe extern "system" fn test_window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
         }
         WM_MOUSEWHEEL => {
-            if lp.0 == TEST_POINT && ((wp.0 >> 16) as i16) < 0 {
-                OFFSET.set(OFFSET.get() + 24);
+            if lp.0 == TEST_POINT {
+                OFFSET.set(OFFSET.get() + if ((wp.0 >> 16) as i16) < 0 { 24 } else { -24 });
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
@@ -90,13 +91,26 @@ fn scroll_desktop_small_selection() {
         )
         .unwrap();
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        assert_ne!(SetTimer(hwnd, 11, 250, None), 0);
-        let result = run_scroll_capture(RectI::from_xywh(128, 128, 180, 80), &AppConfig::default());
-        assert_eq!(OFFSET.get(), 48);
+        let mut previous = None;
+        for up in [false, true] {
+            TICK.set(0);
+            UP.set(up);
+            OFFSET.set(if up { 48 } else { 0 });
+            let _ = InvalidateRect(hwnd, None, false);
+            assert_ne!(SetTimer(hwnd, 11, 250, None), 0);
+            let result =
+                run_scroll_capture(RectI::from_xywh(128, 128, 180, 80), &AppConfig::default());
+            let _ = KillTimer(hwnd, 11);
+            assert_eq!(OFFSET.get(), if up { 0 } else { 48 });
+            let ScrollCaptureAction::CopyToClipboard(img) = result.unwrap() else {
+                panic!("double click did not finish")
+            };
+            assert_eq!((img.width, img.height), (180, 128));
+            if let Some(first) = previous {
+                assert!(img.bgra == first, "direction changed pixels");
+            }
+            previous = Some(img.bgra);
+        }
         let _ = DestroyWindow(hwnd);
-        let ScrollCaptureAction::CopyToClipboard(img) = result.unwrap() else {
-            panic!("double click did not finish")
-        };
-        assert_eq!((img.width, img.height), (180, 128));
     }
 }
