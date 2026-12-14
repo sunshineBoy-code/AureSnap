@@ -1,72 +1,185 @@
-//! GDI painting for the dialog and its owner-drawn navigation buttons.
+//! Direct2D surfaces with native text, icons and GDI fallback.
 use super::*;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
-const INK: u32 = 0x17213c;
-const MUTED: u32 = 0x586681;
-const BG: u32 = 0xf4f6fb;
+use crate::ui::theme::{
+    self, color, ACCENT as BLUE, BG, FIELD, INK, LINE, LINK, MUTED, SELECTED, SURFACE, WARN,
+};
+use std::cell::RefCell;
+use windows::Win32::Graphics::{
+    Direct2D::{Common::*, *},
+    Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+};
 const SIDE: u32 = 0x161d38;
 const WHITE: u32 = 0xffffff;
-const LINE: u32 = 0xdfe5f0;
-const BLUE: u32 = 0x5146da;
-const FIELD: u32 = 0xf5f7fc;
-const WARN: u32 = 0xbb3548;
-fn color(rgb: u32) -> COLORREF {
-    COLORREF(rgb.swap_bytes() >> 8)
+
+struct Layer {
+    target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
+}
+thread_local! {
+    static LAYER:RefCell<Option<Layer>>=const{RefCell::new(None)};
+}
+impl Layer {
+    unsafe fn new() -> Option<Self> {
+        let factory = crate::render::d2d::get_or_create_d2d_factory().ok()?;
+        let target = factory
+            .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+                ..Default::default()
+            })
+            .ok()?;
+        let brush = target
+            .CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)
+            .ok()?;
+        Some(Self { target, brush })
+    }
+    unsafe fn tint(&self, value: u32) {
+        let v = theme::rgb(value);
+        self.brush.SetColor(&D2D1_COLOR_F {
+            r: (v >> 16) as f32 / 255.,
+            g: ((v >> 8) & 255) as f32 / 255.,
+            b: (v & 255) as f32 / 255.,
+            a: 1.,
+        });
+    }
+    unsafe fn shape(&self, r: RECT, bg: u32, edge: u32, d: i32) {
+        self.tint(bg);
+        let mut rect = D2D_RECT_F {
+            left: r.left as _,
+            top: r.top as _,
+            right: r.right as _,
+            bottom: r.bottom as _,
+        };
+        if d == 0 {
+            self.target.FillRectangle(&rect, &self.brush);
+            return;
+        }
+        rect.left += 0.5;
+        rect.top += 0.5;
+        rect.right -= 0.5;
+        rect.bottom -= 0.5;
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: d as f32 / 2.,
+            radiusY: d as f32 / 2.,
+        };
+        self.target.FillRoundedRectangle(&rr, &self.brush);
+        self.tint(edge);
+        self.target.DrawRoundedRectangle(&rr, &self.brush, 1., None);
+    }
 }
 
+// Bind in physical pixels. Finish the background before drawing native glyphs.
+unsafe fn paint(hwnd: HWND, dc: HDC, area: RECT, settings: bool, draw: impl Fn(&Canvas)) {
+    let client = theme::bounds(hwnd);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let dpi = if settings {
+        dpi.min((client.right * 96 / 850).max(80) as u32)
+            .min((client.bottom * 96 / 640).max(80) as u32)
+    } else {
+        dpi
+    };
+    let complete = LAYER.with(|cache| {
+        let Ok(mut slot) = cache.try_borrow_mut() else {
+            return false;
+        };
+        if slot.is_none() {
+            *slot = Layer::new();
+        }
+        let Some(layer) = slot.as_ref() else {
+            return false;
+        };
+        if layer.target.BindDC(dc, &area).is_ok() {
+            layer.target.BeginDraw();
+            draw(&Canvas {
+                dc,
+                client,
+                dpi,
+                layer: Some(layer),
+                foreground: false,
+            });
+            if layer.target.EndDraw(None, None).is_ok() {
+                return true;
+            }
+        }
+        *slot = None;
+        false
+    });
+    draw(&Canvas {
+        dc,
+        client,
+        dpi,
+        layer: None,
+        foreground: complete,
+    });
+}
 pub(super) unsafe fn control(wp: WPARAM, edit: bool) -> isize {
     let dc = HDC(wp.0 as _);
-    let bg = color(if edit { FIELD } else { WHITE });
+    let bg = color(if edit { FIELD } else { SURFACE });
     SetTextColor(dc, color(INK));
     SetBkColor(dc, bg);
     SetDCBrushColor(dc, bg);
     GetStockObject(DC_BRUSH).0 as isize
 }
 
-struct Canvas {
+struct Canvas<'a> {
     dc: HDC,
-    dialog: HWND,
+    client: RECT,
+    dpi: u32,
+    layer: Option<&'a Layer>,
+    foreground: bool,
 }
-impl Canvas {
+impl Canvas<'_> {
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
-        let mut r = RECT {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        };
-        unsafe {
-            let _ = MapDialogRect(self.dialog, &mut r);
-        }
-        r
+        theme::scale(self.client, SIZE, x, y, w, h)
     }
     fn fill(&self, r: RECT, bg: u32) {
+        if self.foreground {
+            return;
+        }
         unsafe {
+            if let Some(layer) = self.layer {
+                return layer.shape(r, bg, bg, 0);
+            }
             SetDCBrushColor(self.dc, color(bg));
             FillRect(self.dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
         }
     }
     fn rounded(&self, r: RECT, bg: u32, edge: u32, radius: i32) {
         unsafe {
+            if self.foreground {
+                return;
+            }
+            let d = radius * self.dpi as i32 / 64;
+            if let Some(layer) = self.layer {
+                return layer.shape(r, bg, edge, d);
+            }
             let brush = SelectObject(self.dc, GetStockObject(DC_BRUSH));
             let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
             SetDCBrushColor(self.dc, color(bg));
             SetDCPenColor(self.dc, color(edge));
-            let d = self.rect(0, 0, radius, radius).right;
             let _ = RoundRect(self.dc, r.left, r.top, r.right, r.bottom, d, d);
             SelectObject(self.dc, brush);
             SelectObject(self.dc, pen);
         }
     }
     fn text(&self, mut rect: RECT, label: &str, size: i32, ink: u32, center: bool) {
+        if self.layer.is_some() {
+            return;
+        }
         unsafe {
             let font = super::super::hotkey_window::create_ui_font(
-                GetDpiForWindow(self.dialog),
+                self.dpi,
                 size,
                 if size >= 17 { 600 } else { 400 },
             );
@@ -89,9 +202,12 @@ impl Canvas {
         }
     }
     fn symbol(&self, mut r: RECT, code: u16, size: i32, ink: u32) {
+        if self.layer.is_some() {
+            return;
+        }
         unsafe {
             let font = CreateFontW(
-                -(size * GetDpiForWindow(self.dialog) as i32 / 96),
+                -(size * self.dpi as i32 / 96),
                 0,
                 0,
                 0,
@@ -127,7 +243,7 @@ impl Canvas {
     }
     fn card(&self, y: i32, h: i32) {
         self.rounded(self.rect(142, y + 1, 374, h), 0xe8edf6, 0xe8edf6, 16);
-        self.rounded(self.rect(142, y, 374, h), WHITE, LINE, 16);
+        self.rounded(self.rect(142, y, 374, h), SURFACE, LINE, 16);
     }
     fn edit(&self, x: i32, y: i32, w: i32) {
         self.rounded(self.rect(x - 4, y - 3, w + 8, 20), FIELD, LINE, 7);
@@ -139,10 +255,13 @@ impl Canvas {
         }
     }
     fn icon(&self, rect: RECT) {
+        if self.layer.is_some() {
+            return;
+        }
         unsafe {
             let module =
                 windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
-            let size = rect.right - rect.left;
+            let size = (rect.right - rect.left).min(rect.bottom - rect.top);
             if let Ok(i) = LoadImageW(
                 module,
                 PCWSTR(tray::EMBEDDED_APP_ICON_ID as _),
@@ -170,7 +289,15 @@ impl Canvas {
 pub(super) unsafe fn window(hwnd: HWND) -> isize {
     let mut ps = PAINTSTRUCT::default();
     let dc = BeginPaint(hwnd, &mut ps);
-    let c = Canvas { dc, dialog: hwnd };
+    background(hwnd, dc);
+    let _ = EndPaint(hwnd, &ps);
+    1
+}
+
+unsafe fn background(hwnd: HWND, dc: HDC) {
+    paint(hwnd, dc, theme::bounds(hwnd), true, |c| draw_page(hwnd, c));
+}
+fn draw_page(hwnd: HWND, c: &Canvas) {
     let flags = state(hwnd);
     let page = (flags & PAGE_MASK) as usize;
     c.fill(c.rect(0, 0, 534, 354), BG);
@@ -202,6 +329,8 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
     c.text(c.rect(144, 24, 365, 14), subtitle, 13, MUTED, false);
     match page {
         0 => {
+            c.card(268, 37);
+            c.label(278, "界面主题");
             c.card(43, 83);
             c.fill(c.rect(155, 86, 344, 1), LINE);
             c.card(137, 85);
@@ -215,7 +344,10 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
         1 => {
             c.card(43, 231);
             c.text(c.rect(155, 51, 326, 18), "全局与选区快捷键", 17, INK, false);
-            let cfg = AppConfig::load().unwrap_or_default();
+            let cfg = c
+                .layer
+                .is_none()
+                .then(|| AppConfig::load().unwrap_or_default());
             for (i, row) in super::super::hotkey_window::HOTKEY_ROWS.iter().enumerate() {
                 let x = 155 + ((i / 6) * 177) as i32;
                 let y = 75 + ((i % 6) * 26) as i32;
@@ -223,7 +355,7 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
                 c.rounded(c.rect(x + 92, y, 68, 18), FIELD, LINE, 6);
                 c.text(
                     c.rect(x + 92, y, 68, 18),
-                    row.field.read_from(&cfg),
+                    cfg.as_ref().map_or("", |cfg| row.field.read_from(cfg)),
                     13,
                     MUTED,
                     true,
@@ -352,7 +484,7 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
             c.note(139, "MIT License   ·   HG Prism contributors");
         }
     }
-    c.fill(c.rect(124, 313, 410, 41), WHITE);
+    c.fill(c.rect(124, 313, 410, 41), SURFACE);
     c.fill(c.rect(124, 313, 410, 1), LINE);
     if flags & DIRTY != 0 {
         c.rounded(c.rect(231, 332, 4, 3), 0xe58b23, 0xe58b23, 4);
@@ -364,17 +496,18 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
             false,
         );
     }
-    let _ = EndPaint(hwnd, &ps);
-    1
 }
 
 pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
     let dis = &*(lp.0 as *const DRAWITEMSTRUCT);
+    paint(hwnd, dis.hDC, dis.rcItem, true, |c| {
+        draw_button(hwnd, dis, c)
+    });
+    focus(dis);
+    1
+}
+fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
     let id = dis.CtlID as i32;
-    let c = Canvas {
-        dc: dis.hDC,
-        dialog: hwnd,
-    };
     let r = dis.rcItem;
     let flags = state(hwnd);
     let nav = (NAV..NAV + 8).contains(&id);
@@ -396,18 +529,18 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
     } else if nav {
         SIDE
     } else if chosen {
-        0xeceaff
+        SELECTED
     } else if segment {
         FIELD
     } else {
-        WHITE
+        SURFACE
     };
     let ink = if active || pressed {
         WHITE
     } else if nav {
         0xd0d9f2
     } else if chosen || id == RESET {
-        BLUE
+        LINK
     } else if matches!(id, OCR_CLEAR | TRANS_CLEAR) {
         WARN
     } else if segment {
@@ -415,7 +548,7 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
     } else {
         INK
     };
-    c.fill(r, if nav { SIDE } else { WHITE });
+    c.fill(r, if nav { SIDE } else { SURFACE });
     let edge = if nav || active || pressed || id == RESET {
         bg
     } else if chosen {
@@ -437,12 +570,30 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
         } else {
             0xb2bdd1
         };
-        c.rounded(c.rect(320, 2, 25, 12), track, track, 16);
+        let h = (12 * c.client.bottom / 354)
+            .min(24 * c.dpi as i32 / 96)
+            .min(r.right / 24);
+        let right = r.right - 2;
+        let top = (r.bottom - h) / 2;
+        let bar = RECT {
+            left: right - 2 * h,
+            top,
+            right,
+            bottom: top + h,
+        };
+        c.rounded(bar, track, track, 18);
+        let gap = (h / 7).max(2);
+        let x = if on { right - h } else { bar.left };
         c.rounded(
-            c.rect(if on { 333 } else { 322 }, 4, 10, 8),
+            RECT {
+                left: x + gap,
+                top: top + gap,
+                right: x + h - gap,
+                bottom: top + h - gap,
+            },
             WHITE,
             WHITE,
-            12,
+            18,
         );
     } else if nav {
         let i = (id - NAV) as usize;
@@ -456,7 +607,7 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
             if active || pressed { WHITE } else { 0xa6b7e0 },
         );
         c.text(c.rect(30, 0, 81, 24), PAGES[i], 15, ink, false);
-    } else if matches!(id, FORMAT | TARGET | DELAY | ENGINE) {
+    } else if matches!(id, THEME | FORMAT | TARGET | DELAY | ENGINE) {
         c.text(c.rect(8, 0, 109, 19), &text(hwnd, id), 14, ink, false);
         c.symbol(
             c.rect(121, 0, 15, 19),
@@ -467,6 +618,32 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
     } else {
         c.text(r, &text(hwnd, id), if footer { 15 } else { 14 }, ink, true);
     }
+}
+
+pub(crate) unsafe fn action(hwnd: HWND, lp: LPARAM, primary: i32) -> isize {
+    use windows::Win32::UI::Controls::ODS_DISABLED;
+    let dis = &*(lp.0 as *const DRAWITEMSTRUCT);
+    let id = dis.CtlID as i32;
+    let label = text(hwnd, id);
+    let (bg, ink) = if dis.itemState.0 & ODS_DISABLED.0 != 0 {
+        (FIELD, MUTED)
+    } else if dis.itemState.0 & ODS_SELECTED.0 != 0 {
+        (0x3931a8, WHITE)
+    } else if id == primary {
+        (BLUE, WHITE)
+    } else {
+        (SURFACE, INK)
+    };
+    paint(hwnd, dis.hDC, dis.rcItem, false, |c| {
+        c.fill(dis.rcItem, BG);
+        c.rounded(dis.rcItem, bg, if ink == WHITE { bg } else { LINE }, 10);
+        c.text(dis.rcItem, &label, 14, ink, true);
+    });
+    focus(dis);
+    1
+}
+unsafe fn focus(dis: &DRAWITEMSTRUCT) {
+    let r = dis.rcItem;
     if dis.itemState.0 & ODS_FOCUS.0 != 0
         && dis.itemState.0 & windows::Win32::UI::Controls::ODS_NOFOCUSRECT.0 == 0
     {
@@ -474,5 +651,43 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
         let _ = InflateRect(&mut focus, -4, -4);
         let _ = DrawFocusRect(dis.hDC, &focus);
     }
-    1
+}
+
+#[cfg(test)]
+#[test]
+fn direct2d_paints_native_surface() {
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, 80, 50);
+        let old = SelectObject(dc, bitmap);
+        let layer = Layer::new().unwrap();
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 50,
+        };
+        layer.target.BindDC(dc, &bounds).unwrap();
+        layer.target.BeginDraw();
+        layer.shape(bounds, BG, BG, 0);
+        layer.shape(
+            RECT {
+                left: 5,
+                top: 5,
+                right: 75,
+                bottom: 45,
+            },
+            BLUE,
+            LINE,
+            10,
+        );
+        layer.target.EndDraw(None, None).unwrap();
+        assert_eq!(GetPixel(dc, 1, 1), color(BG));
+        assert_eq!(GetPixel(dc, 40, 25), color(BLUE));
+        SelectObject(dc, old);
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+    }
 }

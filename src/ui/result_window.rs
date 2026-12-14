@@ -1,6 +1,7 @@
 //! Modern native bilingual Win32 popup window for displaying, editing, copying, translating,
 //! and pinning OCR results.
 
+use super::theme;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -9,25 +10,25 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, MonitorFromPoint,
-    SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateFontW, DeleteObject, FillRect, GetMonitorInfoW, MonitorFromPoint, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
+    HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
+    WM_CTLCOLORBTN, WM_CTLCOLORLISTBOX, WM_DPICHANGED,
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
     GetParent, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW,
     MoveWindow, PostMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BS_OWNERDRAW, CS_HREDRAW, CS_VREDRAW,
     ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDC_ARROW,
-    MINMAXINFO, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_NCDESTROY, WM_SETFONT, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
@@ -304,8 +305,6 @@ struct ResultWindowState {
     buttons: [HWND; 5],
     body_font: HFONT,
     label_font: HFONT,
-    bg_brush: HBRUSH,
-    edit_brush: HBRUSH,
     latest_request_id: Arc<AtomicU64>,
     last_target_lang: Option<String>,
     last_translated_source: Option<String>,
@@ -350,12 +349,6 @@ impl Drop for ResultWindowState {
             }
             if !self.label_font.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(self.label_font.0));
-            }
-            if !self.bg_brush.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.bg_brush.0));
-            }
-            if !self.edit_brush.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.edit_brush.0));
             }
         }
     }
@@ -846,8 +839,6 @@ fn show_result(
         }
     }
 
-    let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x00FA_F7F5)) }; // RGB(245, 247, 250)
-    let edit_brush = unsafe { CreateSolidBrush(COLORREF(0x00FF_FFFF)) }; // RGB(255, 255, 255)
     let body_font = create_ui_font(dpi, 15, FW_NORMAL.0 as i32);
     let label_font = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
 
@@ -1016,7 +1007,7 @@ fn show_result(
         (IDC_BTN_PIN, w!("贴图到桌面")),
         (IDC_BTN_CLOSE, w!("关闭")),
     ];
-    let btn_style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32);
+    let btn_style = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32);
     let mut buttons = [HWND::default(); 5];
     for (idx, &(id, label)) in btn_specs.iter().enumerate() {
         buttons[idx] = unsafe {
@@ -1090,8 +1081,6 @@ fn show_result(
         buttons,
         body_font,
         label_font,
-        bg_brush,
-        edit_brush,
         latest_request_id: Arc::new(AtomicU64::new(0)),
         last_target_lang: None,
         last_translated_source: None,
@@ -1103,6 +1092,7 @@ fn show_result(
     let state_ptr = Box::into_raw(state);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        theme::initialize(hwnd);
     }
 
     let children = ChildHandles {
@@ -1190,43 +1180,67 @@ unsafe extern "system" fn result_wnd_proc(
             }
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_DRAWITEM => LRESULT(
+            super::settings::paint::action(hwnd, lparam, IDC_BTN_TRANSLATE as i32),
+        ),
+        theme::CHANGED => {
+            theme::apply(hwnd);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xffff) as u32;
+            let body = create_ui_font(dpi, 15, FW_NORMAL.0 as i32);
+            let heading = create_ui_font(dpi, 14, FW_SEMIBOLD.0 as i32);
+            let (labels, fields, buttons, old) = {
+                let Ok(mut st) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                (
+                    [st.engine_label, st.lang_label, st.ocr_label, st.trans_label],
+                    [st.engine_combo, st.lang_combo, st.ocr_edit, st.trans_edit],
+                    st.buttons,
+                    [
+                        std::mem::replace(&mut st.body_font, body),
+                        std::mem::replace(&mut st.label_font, heading),
+                    ],
+                )
+            };
+            for child in fields.iter().chain(&buttons) {
+                apply_font(*child, body);
+            }
+            for child in labels {
+                apply_font(child, heading);
+            }
+            for font in old {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            theme::fit(hwnd, *(lparam.0 as *const RECT));
+            LRESULT(0)
+        }
         WM_GETMINMAXINFO => {
-            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            let dpi = GetDpiForWindow(hwnd).max(96);
-            mmi.ptMinTrackSize.x = (MIN_WIDTH as i64 * dpi as i64 / 96) as i32;
-            mmi.ptMinTrackSize.y = (MIN_HEIGHT as i64 * dpi as i64 / 96) as i32;
+            theme::minimum(hwnd, lparam, MIN_WIDTH, MIN_HEIGHT);
             LRESULT(0)
         }
         WM_ERASEBKGND => {
-            let bg_brush = cell.try_borrow().ok().map(|st| st.bg_brush);
-            if let Some(brush) = bg_brush {
-                let hdc = HDC(wparam.0 as *mut c_void);
-                let mut rc = RECT::default();
-                if GetClientRect(hwnd, &mut rc).is_ok() {
-                    let _ = FillRect(hdc, &rc, brush);
-                    return LRESULT(1);
-                }
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            let dc = HDC(wparam.0 as _);
+            FillRect(
+                dc,
+                &theme::bounds(hwnd),
+                theme::brush(dc, theme::BG, theme::INK),
+            );
+            LRESULT(1)
         }
-        WM_CTLCOLORSTATIC => {
-            if let Ok(st) = cell.try_borrow() {
-                let hdc = HDC(wparam.0 as *mut c_void);
-                SetTextColor(hdc, COLORREF(0x002A_170F)); // deep slate text
-                SetBkMode(hdc, TRANSPARENT);
-                SetBkColor(hdc, COLORREF(0x00FA_F7F5));
-                return LRESULT(st.bg_brush.0 as isize);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CTLCOLOREDIT => {
-            if let Ok(st) = cell.try_borrow() {
-                let hdc = HDC(wparam.0 as *mut c_void);
-                SetTextColor(hdc, COLORREF(0x002A_170F)); // deep slate text
-                SetBkColor(hdc, COLORREF(0x00FF_FFFF)); // crisp white edit background
-                return LRESULT(st.edit_brush.0 as isize);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+        WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let dc = HDC(wparam.0 as _);
+            let ctrl = HWND(lparam.0 as _);
+            let Ok(st) = cell.try_borrow() else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            let field = matches!(msg, WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT)
+                || ctrl == st.ocr_edit
+                || ctrl == st.trans_edit;
+            let bg = if field { theme::SURFACE } else { theme::BG };
+            LRESULT(theme::brush(dc, bg, theme::INK).0 as isize)
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {

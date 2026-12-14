@@ -34,7 +34,7 @@ thread_local! {
     static CACHED_DWRITE_FACTORY: RefCell<Option<IDWriteFactory>> = const { RefCell::new(None) };
 }
 
-fn get_or_create_d2d_factory() -> Result<ID2D1Factory1, String> {
+pub(crate) fn get_or_create_d2d_factory() -> Result<ID2D1Factory1, String> {
     CACHED_D2D_FACTORY.with(|cell| {
         if let Some(ref existing) = *cell.borrow() {
             return Ok(existing.clone());
