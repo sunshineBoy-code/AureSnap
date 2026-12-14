@@ -733,8 +733,7 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
             image,
             auto_translate,
         } => {
-            let (text, auto_translate) = crate::ocr::display_result(ocr::recognize_image(&image, &cfg.ocr_language), auto_translate);
-            ui::result_window::show_ocr_result_window(hwnd, text, auto_translate, cfg);
+            ui::result_window::recognize_selection(hwnd, image, auto_translate, cfg);
         }
         OverlayAction::StartScrollCapture { .. } => {}
     }

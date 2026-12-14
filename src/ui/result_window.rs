@@ -39,6 +39,7 @@ use crate::translate::{self, TranslationResult};
 pub const WM_PIN_TEXT_REQUEST: u32 = 0x8000 + 301;
 
 /// Internal message posted from background translation threads to the result window.
+const WM_AI_OCR_DONE: u32 = WM_APP + 102;
 const WM_APP_TRANSLATE_DONE: u32 = WM_APP + 101;
 
 const RESULT_WINDOW_CLASS: PCWSTR = w!("HgJietuOcrResultWindow");
@@ -314,6 +315,7 @@ struct ResultWindowState {
     last_translation_failed: bool,
     cancelled: Arc<AtomicBool>,
     pending_result: PendingTranslation,
+    ai_request: Option<(std::sync::mpsc::Receiver<Result<String, String>>, bool)>,
 }
 
 /// Stores a translation result into `pending` only if `req_id` is still the latest active request
@@ -756,9 +758,29 @@ fn centered_window_origin(win_w: i32, win_h: i32) -> (i32, i32) {
 ///
 /// When `auto_translate` is `true`, translation begins automatically on a background thread and
 /// updates the translation pane safely once complete.
-pub fn show_ocr_result_window(
+pub fn show_ocr_result_window(owner: HWND, text: String, translate: bool, cfg: AppConfig) {
+    show_result(owner, text, None, translate, cfg);
+}
+
+pub fn recognize_selection(
+    owner: HWND,
+    image: crate::types::CapturedImage,
+    translate: bool,
+    cfg: AppConfig,
+) {
+    if cfg.ai_ocr {
+        show_result(owner, String::new(), Some(image), translate, cfg);
+    } else {
+        let result = crate::ocr::recognize_image(&image, &cfg.ocr_language);
+        let (text, translate) = crate::ocr::display_result(result, translate);
+        show_ocr_result_window(owner, text, translate, cfg);
+    }
+}
+
+fn show_result(
     owner_hwnd: HWND,
     ocr_text: String,
+    image: Option<crate::types::CapturedImage>,
     auto_translate: bool,
     mut config: AppConfig,
 ) {
@@ -1061,6 +1083,7 @@ pub fn show_ocr_result_window(
         last_translation_failed: false,
         cancelled: Arc::new(AtomicBool::new(false)),
         pending_result: Arc::new(Mutex::new(None)),
+        ai_request: None,
     }));
     let state_ptr = Box::into_raw(state);
     unsafe {
@@ -1080,7 +1103,25 @@ pub fn show_ocr_result_window(
     };
     layout_controls(hwnd, children);
 
-    if auto_translate && !ocr_text.trim().is_empty() {
+    if let Some(image) = image {
+        set_window_text_utf8(ocr_label, "正在使用 AI 识别文字…");
+        let (tx, rx) = std::sync::mpsc::channel();
+        unsafe {
+            (*state_ptr).borrow_mut().ai_request = Some((rx, auto_translate));
+            for control in [ocr_edit, engine_combo, lang_combo] {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(control, false);
+            }
+        }
+        let target = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let result = translate::recognize_with_ai(&image, &config);
+            if tx.send(result).is_ok() {
+                unsafe {
+                    let _ = PostMessageW(HWND(target as _), WM_AI_OCR_DONE, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    } else if auto_translate && !ocr_text.trim().is_empty() {
         let cell = unsafe { &*state_ptr };
         start_translation(
             hwnd,
@@ -1361,6 +1402,54 @@ unsafe extern "system" fn result_wnd_proc(
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
+        }
+        WM_AI_OCR_DONE => {
+            let (result, auto, cfg, label, edit, engine, lang, owner) = {
+                let Ok(mut st) = cell.try_borrow_mut() else {
+                    return LRESULT(0);
+                };
+                let Some((rx, auto)) = &st.ai_request else {
+                    return LRESULT(0);
+                };
+                let Ok(result) = rx.try_recv() else {
+                    return LRESULT(0);
+                };
+                let auto = *auto;
+                st.ai_request = None;
+                (
+                    result,
+                    auto,
+                    st.config.clone(),
+                    st.ocr_label,
+                    st.ocr_edit,
+                    st.engine_combo,
+                    st.lang_combo,
+                    st.owner_hwnd,
+                )
+            };
+            for control in [edit, engine, lang] {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(control, true);
+            }
+            match result {
+                Ok(text) if !text.trim().is_empty() => {
+                    set_window_text_utf8(label, "识别原文（AI）");
+                    set_window_text_utf8(edit, &to_crlf(&text));
+                    if auto {
+                        start_translation(
+                            hwnd,
+                            cell,
+                            Some(&cfg.translate_engine),
+                            &cfg.translate_target_lang,
+                        );
+                    }
+                }
+                Ok(_) => set_window_text_utf8(label, "AI 未识别到文字"),
+                Err(err) => {
+                    set_window_text_utf8(label, "AI 识别失败");
+                    crate::platform::tray::show_balloon_tip(owner, "AI 识别失败", &err);
+                }
+            }
+            LRESULT(0)
         }
         WM_APP_TRANSLATE_DONE => {
             let info = cell.try_borrow().ok().map(|st| {

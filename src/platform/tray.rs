@@ -66,7 +66,7 @@ pub const IDM_SETTINGS: u32 = 1012;
 pub const IDM_HOTKEY_SETTINGS: u32 = 1011;
 
 const TRAY_ICON_UID: u32 = 1;
-const EMBEDDED_APP_ICON_ID: usize = 1;
+pub(crate) const EMBEDDED_APP_ICON_ID: usize = 1;
 const RUN_REG_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_REG_VALUE_NAME: PCWSTR = w!("HGPrism");
 
