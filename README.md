@@ -9,6 +9,7 @@
 [![Version](https://img.shields.io/github/v/release/sunshineBoy-code/hg-prism?label=Version&color=0ea5e9&style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 [![CI](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml/badge.svg)](https://github.com/sunshineBoy-code/hg-prism/actions/workflows/ci.yml)
 
 </div>
@@ -33,7 +34,7 @@
 | :--- | :--- |
 | **极速捕获与色彩** | 基于 DXGI Desktop Duplication 持久缓存与自动降级机制，原生兼容 **HDR 10-bit（R10G10B10A2 / F16）** 与多显示器混合 DPI，按下热键毫秒级定格画面。 |
 | **智能窗口识别** | 自动枚举桌面顶层与子窗口边界，鼠标悬停即可高亮吸附目标窗口或控件区域，支持自由拖拽微调选区。 |
-| **像素放大镜取色** | 选区与悬停时实时显示高倍率像素放大镜，支持 HEX / RGB 颜色值读取，一键 `C` 键复制当前像素色值。 |
+| **像素放大镜取色** | 选区与悬停时实时显示高倍率像素放大镜，支持 HEX / RGB 颜色值读取，无需框选，按 `Shift` 切换显示格式，按 `C` 复制当前色值。 |
 | **矢量标注引擎** | 内置矩形、椭圆、箭头、直线、画笔、**荧光笔**、马赛克、序号与文字工具；按住 `Shift` 绘制正圆/正方形/水平垂直线；文字工具原生支持**中文 IME 候选框实时跟随**。 |
 | **独立 Direct2D 贴图 & 实况文字** | 独立硬件加速桌面置顶窗口，支持截图贴图与**剪贴板纯文本便签**；内置对标 PixPin 的**实况文字（Live Text）自由划选复制**，后台无感完成 OCR 词块定位，悬停自动切换工字光标，直接拖拽框选文字按 `Ctrl+C` 复制或右键翻译（按住 `Alt` 强制拖动窗口）；支持滚轮缩放、透明度调节、**缩略图折叠/展开**以及**鼠标穿透（Click-Through）**。 |
 | **WinRT 离线 OCR** | 直接调用 Windows 内置 WinRT `Windows.Media.Ocr` 引擎，纯本地离线高精度识别中英文与多语言文字，零云端延迟、保护隐私。 |
@@ -178,3 +179,7 @@ cargo build --release
 1. 从 `main` 检出功能或修复分支（如 `git checkout -b feat/your-feature`）。
 2. 完成修改后，确保本地通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`。
 3. 推送分支并创建 Pull Request，等待 GitHub Actions `CI / verify` 检查全部通过并完成代码评审后合并。
+
+## 开源协议
+
+HG Prism 采用 [MIT 许可证](LICENSE)。
