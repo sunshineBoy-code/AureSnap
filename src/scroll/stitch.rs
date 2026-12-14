@@ -55,6 +55,7 @@ impl Default for ScrollStitcher {
 }
 
 impl ScrollStitcher {
+    pub const MAX_FRAMES: usize = 200;
     /// Default vertical height safety cap in pixels.
     pub const DEFAULT_MAX_HEIGHT: u32 = 16_384;
 
@@ -75,6 +76,9 @@ impl ScrollStitcher {
 
     /// Pushes a new viewport frame and stitches any newly revealed vertical content.
     pub fn push_frame(&mut self, frame: CapturedImage) -> StitchOutcome {
+        if self.frame_count >= Self::MAX_FRAMES {
+            return StitchOutcome::Unchanged;
+        }
         if !is_valid_image(&frame) {
             return StitchOutcome::Unchanged;
         }
@@ -620,6 +624,19 @@ mod tests {
             }
         }
         bgra
+    }
+
+    #[test]
+    fn hard_frame_limit_rejects_another_append() {
+        let mut stitcher = ScrollStitcher::default();
+        let doc = make_textured_doc(240, 500, 1);
+        stitcher.push_frame(slice_frame(&doc, 240, 0, 220, 0, 0));
+        stitcher.frame_count = ScrollStitcher::MAX_FRAMES;
+        assert_eq!(
+            stitcher.push_frame(slice_frame(&doc, 240, 60, 220, 0, 0)),
+            StitchOutcome::Unchanged
+        );
+        assert_eq!(stitcher.dimensions(), (240, 220));
     }
 
     #[test]

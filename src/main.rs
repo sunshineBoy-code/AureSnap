@@ -732,9 +732,12 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
         OverlayAction::Ocr {
             image,
             auto_translate,
-        } => {
-            ui::result_window::recognize_selection(hwnd, image, auto_translate, cfg);
-        }
+        } => match AppConfig::load() {
+            Ok(current) => {
+                ui::result_window::recognize_selection(hwnd, image, auto_translate, current)
+            }
+            Err(err) => tray::show_balloon_tip(hwnd, "识别已取消", &err),
+        },
         OverlayAction::StartScrollCapture { .. } => {}
     }
 }
@@ -1092,7 +1095,7 @@ fn main() {
         let error = cfg.save().err();
         (cfg, error)
     } else {
-        match AppConfig::load() {
+        match AppConfig::load_at_startup() {
             Ok(cfg) => (cfg, None),
             Err(err) => (AppConfig::default(), Some(err)),
         }

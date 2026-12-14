@@ -999,6 +999,9 @@ fn rollback_swapped_binary(exe_path: &Path, new_path: &Path, old_path: &Path) {
 /// atomically swaps the current executable on NTFS with automatic rollback, and spawns the new
 /// executable with `--wait-old-pid <current_pid>`.
 pub fn download_and_apply_update(info: &UpdateInfo) -> Result<(), String> {
+    if info.sha256_hex.is_none() && info.sha256_url.is_none() {
+        return Err("更新缺少 SHA-256 校验信息，已停止下载安装。".into());
+    }
     let bytes = http_get_https_bytes(&info.download_url, &[], MAX_BINARY_BYTES)?;
     validate_pe_binary(&bytes)?;
 
@@ -1177,6 +1180,17 @@ mod tests {
 
         assert!(verify_sha256(b"abd", line).is_err());
         assert!(verify_sha256(b"abc", "not-a-valid-hash").is_err());
+    }
+
+    #[test]
+    fn missing_checksum_stops_before_download() {
+        let info = parse_manifest_json(
+            r#"{"version":"1.2.2","download_url":"https://example.org/app.exe"}"#,
+        )
+        .unwrap();
+        assert!(download_and_apply_update(&info)
+            .unwrap_err()
+            .contains("SHA-256"));
     }
 
     #[test]

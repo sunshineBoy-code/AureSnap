@@ -523,6 +523,9 @@ impl ScrollController {
 
     fn pause_button_label(&self) -> &'static str {
         match self.mode {
+            _ if self.reached_max_frames && self.max_frames >= ScrollStitcher::MAX_FRAMES => {
+                "已达上限"
+            }
             ScrollMode::HeightLimit => "已达上限",
             ScrollMode::Running => "转手动 (空格)",
             ScrollMode::Manual => "自动 (空格)",
@@ -559,6 +562,9 @@ impl ScrollController {
 
     fn toggle_pause_resume(&mut self) -> (HWND, HWND, COLORREF, &'static str) {
         self.mode = match self.mode {
+            _ if self.reached_max_frames && self.max_frames >= ScrollStitcher::MAX_FRAMES => {
+                ScrollMode::ReachedBottom
+            }
             ScrollMode::HeightLimit => ScrollMode::HeightLimit,
             ScrollMode::Manual => {
                 self.unchanged_streak=0;
@@ -567,7 +573,7 @@ impl ScrollController {
             }
             _ => {
                 if self.reached_max_frames {
-                    self.max_frames = (self.max_frames + 10).min(200);
+                    self.max_frames = (self.max_frames + 10).min(ScrollStitcher::MAX_FRAMES);
                 }
                 self.capture_failures = 0;
                 self.unchanged_streak = 0;
@@ -659,7 +665,9 @@ pub fn run_scroll_capture(
     let font_btn = create_ui_font(13, FW_NORMAL.0 as i32);
 
     let delay_ms = config.scroll_delay_ms.clamp(120, 1000);
-    let max_frames = config.scroll_max_frames.clamp(2, 200);
+    let max_frames = config
+        .scroll_max_frames
+        .clamp(2, ScrollStitcher::MAX_FRAMES);
 
     let state_ptr = Box::into_raw(Box::new(RefCell::new(ScrollController {
         region,
