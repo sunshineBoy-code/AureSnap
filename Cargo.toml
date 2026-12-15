@@ -1,12 +1,12 @@
 [package]
-name = "hg-prism"
-version = "1.6.0"
+name = "auresnap"
+version = "1.7.0"
 edition = "2021"
 license = "MIT"
-description = "HG Prism — Lightweight native Windows screenshot, annotation, OCR, scrolling capture, translation, and screen-pinning tool"
+description = "AureSnap — Lightweight native Windows screenshot, annotation, OCR, scrolling capture, translation, and screen-pinning tool"
 
 [[bin]]
-name = "HGPrism"
+name = "AureSnap"
 path = "src/main.rs"
 
 [dependencies]

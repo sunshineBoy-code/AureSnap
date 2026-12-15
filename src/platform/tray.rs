@@ -4,15 +4,10 @@
 use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::ptr;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, POINT, SYSTEMTIME, WPARAM,
-};
-use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP, HDC,
+    ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, POINT, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -31,9 +26,9 @@ use windows::Win32::UI::Shell::{
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     GetSystemMetrics, LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
+    TrackPopupMenu, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
     MF_GRAYED, MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WM_NULL,
 };
@@ -94,10 +89,9 @@ pub struct TrayIcon {
 }
 
 impl TrayIcon {
-    /// Loads the embedded multi-resolution application icon (falling back to our procedural
-    /// modern squircle icon) and registers it in the Windows system tray for `hwnd`.
+    /// Register the application icon at the current system tray size.
     pub fn new(hwnd: HWND) -> Result<Self, String> {
-        let icon = load_embedded_tray_icon().or_else(|_| create_procedural_tray_icon())?;
+        let icon = load_embedded_tray_icon().or_else(|_| fallback_tray_icon())?;
 
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -107,7 +101,7 @@ impl TrayIcon {
         nid.uCallbackMessage = WM_TRAY_ICON;
         nid.hIcon = icon;
 
-        copy_str_to_utf16_buf("HG Prism - 极速截图·贴图·OCR·翻译", &mut nid.szTip);
+        copy_str_to_utf16_buf("AureSnap · 贴图、OCR 与翻译", &mut nid.szTip);
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if !ok.as_bool() {
@@ -435,330 +429,11 @@ pub fn register_taskbar_created_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
 }
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
-    let qx = px.abs() - bx + r;
-    let qy = py.abs() - by + r;
-    let out = qx.max(0.0).hypot(qy.max(0.0)) - r;
-    let inside = qx.max(qy).min(0.0);
-    out + inside
-}
-
-/// Evaluates the modern "HG" monogram icon design at normalized coordinates `(u, v)` in `[0, 1]`.
-/// Matches `assets/jietu.ico`: deep obsidian-to-midnight-indigo rounded squircle
-/// (`#090D1A` -> `#171F3A` -> `#0D253F`) with a glowing cyan-indigo rim highlight
-/// (`#818CF8` -> `#38BDF8`), subtle corner viewfinder ticks, bold luminous white `H`,
-/// and vivid electric cyan `G`.
-fn sample_modern_icon(u: f32, v: f32, size: u32) -> [f32; 4] {
-    let px = u - 0.5;
-    let py = v - 0.5;
-    let aa = (0.50 / size as f32).max(0.0020);
-    let is_small = size <= 16;
-    let is_med = size <= 32;
-
-    // 1. Outer rounded squircle badge
-    let d_badge = sd_rounded_box(px, py, 0.462, 0.462, 0.212);
-    let badge_alpha = 1.0 - smoothstep(-aa, aa, d_badge);
-    if badge_alpha <= 0.0001 {
-        return [0.0, 0.0, 0.0, 0.0];
-    }
-
-    // 2. Deep obsidian -> midnight indigo -> deep ocean slate background gradient
-    let t = (0.54 * u + 0.46 * v).clamp(0.0, 1.0);
-    let (mut r, mut g, mut b) = if t < 0.52 {
-        let k = t / 0.52;
-        (
-            lerp(9.0 / 255.0, 23.0 / 255.0, k),
-            lerp(13.0 / 255.0, 31.0 / 255.0, k),
-            lerp(26.0 / 255.0, 58.0 / 255.0, k),
-        )
-    } else {
-        let k = (t - 0.52) / 0.48;
-        (
-            lerp(23.0 / 255.0, 13.0 / 255.0, k),
-            lerp(31.0 / 255.0, 37.0 / 255.0, k),
-            lerp(58.0 / 255.0, 63.0 / 255.0, k),
-        )
-    };
-
-    // Subtle ambient depth glows (indigo behind H, electric cyan behind G)
-    let d_glow_h = (px + 0.19).hypot(py + 0.05);
-    let glow_h = (-(d_glow_h * d_glow_h) / 0.11).exp() * 0.15;
-    r = (r + 0.45 * glow_h).min(1.0);
-    g = (g + 0.50 * glow_h).min(1.0);
-    b = (b + 0.98 * glow_h).min(1.0);
-
-    let d_glow_g = (px - 0.19).hypot(py - 0.03);
-    let glow_g = (-(d_glow_g * d_glow_g) / 0.105).exp() * 0.22;
-    r = (r + 0.08 * glow_g).min(1.0);
-    g = (g + 0.78 * glow_g).min(1.0);
-    b = (b + 0.96 * glow_g).min(1.0);
-
-    let mut blend = |cr: f32, cg: f32, cb: f32, ca: f32| {
-        let ca = ca.clamp(0.0, 1.0);
-        r = lerp(r, cr, ca);
-        g = lerp(g, cg, ca);
-        b = lerp(b, cb, ca);
-    };
-
-    // 3. Crisp glowing cyan-indigo rim highlight (#818CF8 -> #38BDF8)
-    let rim_width = if is_small {
-        0.048
-    } else if is_med {
-        0.032
-    } else {
-        0.025
-    };
-    let rim_band = (1.0 - smoothstep(-aa * 0.3, aa * 0.8, d_badge))
-        * smoothstep(-rim_width - aa, -rim_width + aa, d_badge);
-    let rim_t = (0.55 * u + 0.45 * v).clamp(0.0, 1.0);
-    let rim_r = lerp(129.0 / 255.0, 56.0 / 255.0, rim_t);
-    let rim_g = lerp(140.0 / 255.0, 189.0 / 255.0, rim_t);
-    let rim_b = 248.0 / 255.0;
-    let diag_light = (u + v - 1.0).abs();
-    let rim_alpha = rim_band * lerp(0.32, 0.82, diag_light);
-    blend(rim_r, rim_g, rim_b, rim_alpha);
-
-    // 4. Subtle modern corner viewfinder ticks (top-right & bottom-left)
-    if !is_small {
-        let tick_outer = 0.370;
-        let tick_arm = 0.082;
-        let tick_thick = if is_med { 0.020 } else { 0.017 };
-        let tick_r = tick_thick * 0.42;
-
-        let tr_h = sd_rounded_box(
-            px - (tick_outer - tick_arm * 0.5),
-            py - (-tick_outer + tick_thick * 0.5),
-            tick_arm * 0.5,
-            tick_thick * 0.5,
-            tick_r,
-        );
-        let tr_v = sd_rounded_box(
-            px - (tick_outer - tick_thick * 0.5),
-            py - (-tick_outer + tick_arm * 0.5),
-            tick_thick * 0.5,
-            tick_arm * 0.5,
-            tick_r,
-        );
-        let tr_a = (1.0 - smoothstep(-aa * 0.85, aa * 0.85, tr_h.min(tr_v))) * 0.62;
-        blend(56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0, tr_a);
-
-        let bl_h = sd_rounded_box(
-            px - (-tick_outer + tick_arm * 0.5),
-            py - (tick_outer - tick_thick * 0.5),
-            tick_arm * 0.5,
-            tick_thick * 0.5,
-            tick_r,
-        );
-        let bl_v = sd_rounded_box(
-            px - (-tick_outer + tick_thick * 0.5),
-            py - (tick_outer - tick_arm * 0.5),
-            tick_thick * 0.5,
-            tick_arm * 0.5,
-            tick_r,
-        );
-        let bl_a = (1.0 - smoothstep(-aa * 0.85, aa * 0.85, bl_h.min(bl_v))) * 0.50;
-        blend(129.0 / 255.0, 140.0 / 255.0, 248.0 / 255.0, bl_a);
-    }
-
-    // 5. Bold Modern Geometric "HG" Monogram
-    let hh = if is_small { 0.258 } else { 0.238 };
-    let sw = if is_small {
-        0.090
-    } else if is_med {
-        0.084
-    } else {
-        0.080
-    };
-    let cr = if is_small { 0.011 } else { 0.012 };
-
-    // Letter "H" (Left half)
-    let hx0 = if is_small { -0.365 } else { -0.352 };
-    let hx1 = if is_small { -0.048 } else { -0.052 };
-    let h_bar_y = -0.004;
-    let h_bar_h = sw * 0.88;
-
-    let sdf_h = |x: f32, y: f32| -> f32 {
-        let d_left = sd_rounded_box(x - (hx0 + sw * 0.5), y, sw * 0.5, hh, cr);
-        let d_right = sd_rounded_box(x - (hx1 - sw * 0.5), y, sw * 0.5, hh, cr);
-        let bar_cx = 0.5 * (hx0 + hx1);
-        let bar_hw = 0.5 * (hx1 - hx0) - sw * 0.35;
-        let d_bar = sd_rounded_box(x - bar_cx, y - h_bar_y, bar_hw, h_bar_h * 0.5, cr * 0.7);
-        d_left.min(d_right).min(d_bar)
-    };
-
-    // Letter "G" (Right half)
-    let gx0 = if is_small { 0.032 } else { 0.034 };
-    let gx1 = if is_small { 0.368 } else { 0.356 };
-    let gcx = 0.5 * (gx0 + gx1);
-    let ghw = 0.5 * (gx1 - gx0);
-    let g_outer_r = if is_small { 0.122 } else { 0.128 };
-    let g_inner_r = (g_outer_r - sw).max(0.036);
-
-    let cut_top = if is_small { -0.142 } else { -0.122 };
-    let cut_bot = 0.018;
-    let cut_left = gcx + 0.020;
-    let cut_right = gx1 + 0.08;
-    let cut_cx = 0.5 * (cut_left + cut_right);
-    let cut_cy = 0.5 * (cut_top + cut_bot);
-    let cut_hw = 0.5 * (cut_right - cut_left);
-    let cut_hh = 0.5 * (cut_bot - cut_top);
-
-    let gbar_y = 0.016;
-    let gbar_h = sw * 0.86;
-    let gbar_left = gcx - 0.012;
-    let gbar_right = gx1;
-    let gbar_cx = 0.5 * (gbar_left + gbar_right);
-    let gbar_hw = 0.5 * (gbar_right - gbar_left);
-
-    let sdf_g = |x: f32, y: f32| -> f32 {
-        let d_outer = sd_rounded_box(x - gcx, y, ghw, hh, g_outer_r);
-        let d_inner = sd_rounded_box(x - gcx, y, ghw - sw, hh - sw, g_inner_r);
-        let d_ring = d_outer.max(-d_inner);
-        let d_cut = sd_rounded_box(x - cut_cx, y - cut_cy, cut_hw, cut_hh, 0.008);
-        let d_arc = d_ring.max(-d_cut);
-        let d_bar = sd_rounded_box(x - gbar_cx, y - gbar_y, gbar_hw, gbar_h * 0.5, cr);
-        d_arc.min(d_bar)
-    };
-
-    // Soft drop shadow under HG letters
-    let d_shadow = sdf_h(px, py - 0.016).min(sdf_g(px, py - 0.016));
-    let shadow_a = (1.0 - smoothstep(-0.012, 0.028, d_shadow)) * 0.42;
-    blend(0.01, 0.03, 0.08, shadow_a);
-
-    // Subtle luminous cyan bloom around G
-    let d_g = sdf_g(px, py);
-    let g_glow_a = (-d_g.max(0.0) * 14.0).exp() * if is_small { 0.12 } else { 0.20 };
-    blend(34.0 / 255.0, 211.0 / 255.0, 238.0 / 255.0, g_glow_a);
-
-    // Fill "H": crisp luminous white (#F8FAFC) with subtle vertical sheen
-    let d_h = sdf_h(px, py);
-    let h_alpha = 1.0 - smoothstep(-aa * 0.85, aa * 0.85, d_h);
-    let ht = ((py + hh) / (2.0 * hh)).clamp(0.0, 1.0);
-    blend(
-        lerp(1.0, 232.0 / 255.0, ht),
-        lerp(1.0, 240.0 / 255.0, ht),
-        lerp(1.0, 250.0 / 255.0, ht),
-        h_alpha,
-    );
-
-    // Fill "G": vivid electric cyan (#22D3EE -> #38BDF8) gradient
-    let g_alpha = 1.0 - smoothstep(-aa * 0.85, aa * 0.85, d_g);
-    let gt = (0.45 * ((px - gx0) / (gx1 - gx0)) + 0.55 * ((py + hh) / (2.0 * hh))).clamp(0.0, 1.0);
-    blend(
-        lerp(50.0 / 255.0, 56.0 / 255.0, gt),
-        lerp(228.0 / 255.0, 189.0 / 255.0, gt),
-        lerp(246.0 / 255.0, 250.0 / 255.0, gt),
-        g_alpha,
-    );
-
-    [r, g, b, badge_alpha]
-}
-
-/// Generates a 4x-supersampled crisp 32x32 BGRA pixel buffer matching `assets/jietu.ico`.
-fn render_tray_icon_pixels() -> Vec<u8> {
-    const SIZE: u32 = 32;
-    const SS: u32 = 4;
-    let inv_n = 1.0 / (SS * SS) as f32;
-    let mut bgra = vec![0u8; (SIZE * SIZE * 4) as usize];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let mut pr = 0.0f32;
-            let mut pg = 0.0f32;
-            let mut pb = 0.0f32;
-            let mut pa = 0.0f32;
-
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let u = (x as f32 + (sx as f32 + 0.5) / SS as f32) / SIZE as f32;
-                    let v = (y as f32 + (sy as f32 + 0.5) / SS as f32) / SIZE as f32;
-                    let [r, g, b, a] = sample_modern_icon(u, v, SIZE);
-                    pr += r * a;
-                    pg += g * a;
-                    pb += b * a;
-                    pa += a;
-                }
-            }
-
-            pa *= inv_n;
-            let (r, g, b) = if pa > 1e-5 {
-                (
-                    (pr * inv_n / pa).clamp(0.0, 1.0),
-                    (pg * inv_n / pa).clamp(0.0, 1.0),
-                    (pb * inv_n / pa).clamp(0.0, 1.0),
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-
-            let idx = ((y * SIZE + x) * 4) as usize;
-            bgra[idx] = (b * 255.0).round() as u8;
-            bgra[idx + 1] = (g * 255.0).round() as u8;
-            bgra[idx + 2] = (r * 255.0).round() as u8;
-            bgra[idx + 3] = (pa.clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
-
-    bgra
-}
-
-fn create_procedural_tray_icon() -> Result<HICON, String> {
-    const SIZE: i32 = 32;
-    let pixels = render_tray_icon_pixels();
-
-    unsafe {
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE,
-            biHeight: -SIZE, // top-down
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        };
-
-        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-        let hbm_color: HBITMAP =
-            CreateDIBSection(HDC::default(), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                .map_err(|e| format!("CreateDIBSection for tray icon failed: {e}"))?;
-        if bits.is_null() {
-            let _ = DeleteObject(hbm_color);
-            return Err("CreateDIBSection returned null pixel buffer".to_string());
-        }
-        ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
-
-        let mask_bytes = vec![0u8; (SIZE as usize / 8) * (SIZE as usize)];
-        let hbm_mask: HBITMAP =
-            CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bytes.as_ptr() as *const _));
-        if hbm_mask.is_invalid() {
-            let _ = DeleteObject(hbm_color);
-            return Err("CreateBitmap for tray icon mask failed".to_string());
-        }
-
-        let icon_info = ICONINFO {
-            fIcon: BOOL(1),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hbm_mask,
-            hbmColor: hbm_color,
-        };
-        let icon_res = CreateIconIndirect(&icon_info);
-
-        let _ = DeleteObject(hbm_color);
-        let _ = DeleteObject(hbm_mask);
-
-        icon_res.map_err(|e| format!("CreateIconIndirect failed: {e}"))
-    }
+// Use the same artwork even if the Windows resource lookup fails.
+fn fallback_tray_icon() -> Result<HICON, String> {
+    let frame = include_bytes!(concat!(env!("OUT_DIR"), "/tray.dib"));
+    unsafe { CreateIconFromResourceEx(frame, true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR) }
+        .map_err(|e| format!("CreateIconFromResourceEx failed: {e}"))
 }
 
 /// Registers the configured capture, scroll-capture, and pin global hotkeys for `hwnd`.
@@ -805,13 +480,17 @@ pub fn unregister_app_hotkeys(hwnd: HWND) {
     }
 }
 
-pub(crate) fn default_save_stem() -> String {
+fn default_save_stem() -> String {
+    format!("AureSnap_{}", capture_timestamp())
+}
+
+pub(crate) fn capture_timestamp() -> String {
     let mut st = SYSTEMTIME::default();
     unsafe {
         GetLocalTime(&mut st);
     }
     format!(
-        "HGPrism_{:04}{:02}{:02}_{:02}{:02}{:02}",
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     )
 }
@@ -1018,38 +697,9 @@ mod tests {
     use crate::types::ColorRgba;
 
     #[test]
-    fn procedural_icon_pixels_have_expected_size_and_content() {
-        let pixels = render_tray_icon_pixels();
-        assert_eq!(pixels.len(), 32 * 32 * 4);
-        // Extreme corner (0,0) outside rounded squircle badge should be transparent.
-        assert_eq!(pixels[3], 0);
-
-        // Left-side "H" vertical stem (u ~= 0.19, v ~= 0.50 -> x=6, y=16) should be crisp white.
-        let h_stem = (16 * 32 + 6) * 4;
-        assert_eq!(pixels[h_stem + 3], 255);
-        assert!(
-            pixels[h_stem] > 220 && pixels[h_stem + 1] > 220 && pixels[h_stem + 2] > 220,
-            "expected white H stem BGRA, got {:?}",
-            &pixels[h_stem..h_stem + 4]
-        );
-
-        // Right-side "G" left vertical arc (u ~= 0.578, v ~= 0.50 -> x=18, y=16) should be electric cyan.
-        let g_arc = (16 * 32 + 18) * 4;
-        assert_eq!(pixels[g_arc + 3], 255);
-        assert!(
-            pixels[g_arc] > 210 && pixels[g_arc + 1] > 180 && pixels[g_arc + 2] < 100,
-            "expected electric cyan G stroke BGRA, got {:?}",
-            &pixels[g_arc..g_arc + 4]
-        );
-
-        // Center gap between H and G (x=15, y=16) should be dark obsidian/indigo background (opaque).
-        let gap = (16 * 32 + 15) * 4;
-        assert_eq!(pixels[gap + 3], 255);
-        assert!(
-            pixels[gap + 2] < 60 && pixels[gap + 1] < 90,
-            "expected dark background gap between H and G, got {:?}",
-            &pixels[gap..gap + 4]
-        );
+    fn fallback_icon_loads_without_resource_lookup() {
+        let icon = fallback_tray_icon().unwrap();
+        unsafe { DestroyIcon(icon).unwrap() };
     }
 
     #[test]
@@ -1105,7 +755,7 @@ mod tests {
                 let decoded = CapturedImage::decode_png(frame).expect("decode 256x256 ICO PNG");
                 assert_eq!(decoded.width, 256);
                 assert_eq!(decoded.height, 256);
-                // All 4 corners outside the squircle must be 100% transparent, center opaque.
+                // All 4 corners outside the portrait must be 100% transparent, with a near-opaque center.
                 let corners = [
                     0,
                     255 * 4,
@@ -1116,24 +766,9 @@ mod tests {
                     assert_eq!(decoded.bgra[c + 3], 0, "corner at byte offset {c} must be transparent");
                 }
                 let c_idx = (128 * 256 + 128) * 4;
-                assert_eq!(decoded.bgra[c_idx + 3], 255);
-                // Verify bright brushed-titanium HG monogram pixels in the central region.
-                let mut bright_hg_pixels = 0usize;
-                for y in 64..192 {
-                    for x in 40..216 {
-                        let idx = (y * 256 + x) * 4;
-                        let lum = decoded.bgra[idx] as u32
-                            + decoded.bgra[idx + 1] as u32
-                            + decoded.bgra[idx + 2] as u32;
-                        if decoded.bgra[idx + 3] == 255 && lum > 540 {
-                            bright_hg_pixels += 1;
-                        }
-                    }
-                }
-                assert!(
-                    bright_hg_pixels > 1000,
-                    "expected >1000 bright titanium HG pixels in 256x256 icon, got {bright_hg_pixels}"
-                );
+                assert!(decoded.bgra[c_idx + 3] >= 250);
+                // The README and Windows must show the same artwork.
+                assert_eq!(frame, include_bytes!("../../assets/hg_prism_256.png"));
             } else {
                 // Smaller frames are 32bpp BITMAPINFOHEADER DIBs.
                 let hdr_size = u32::from_le_bytes(frame[0..4].try_into().unwrap());
@@ -1187,19 +822,19 @@ mod tests {
         let t2 = u32::from_le_bytes(rsrc[32..36].try_into().unwrap());
         assert_eq!([t0, t1, t2], [3, 14, 16]);
 
-        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and ProductName "HG Prism" in `.rsrc`.
+        // Verify VS_FIXEDFILEINFO signature 0xFEEF04BD and ProductName "AureSnap" in `.rsrc`.
         let magic = 0xFEEF_04BDu32.to_le_bytes();
         assert!(
             rsrc.windows(4).any(|w| w == magic),
             "VS_FIXEDFILEINFO signature not found in .rsrc"
         );
-        let product_utf16: Vec<u8> = "HG Prism"
+        let product_utf16: Vec<u8> = "AureSnap"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
         assert!(
             rsrc.windows(product_utf16.len()).any(|w| w == product_utf16),
-            "ProductName 'HG Prism' not found in .rsrc"
+            "ProductName 'AureSnap' not found in .rsrc"
         );
         let ver_utf16: Vec<u8> = concat!(env!("CARGO_PKG_VERSION"), ".0")
             .encode_utf16()
@@ -1223,7 +858,7 @@ mod tests {
     #[test]
     fn default_filename_format_matches_pattern() {
         let stem = default_save_stem();
-        assert!(stem.starts_with("HGPrism_"));
+        assert!(stem.starts_with("AureSnap_"));
         assert!(Path::new(&stem).extension().is_none());
     }
 

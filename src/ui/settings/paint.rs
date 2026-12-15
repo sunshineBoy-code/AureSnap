@@ -7,14 +7,14 @@ use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
 use crate::ui::theme::{
-    self, color, ACCENT as BLUE, BG, FIELD, INK, LINE, LINK, MUTED, SELECTED, SURFACE, WARN,
+    self, color, ACCENT, BG, FIELD, GOLD, INK, LINE, LINK, MUTED, PRESSED, SELECTED, SELECTED_EDGE,
+    SHADOW, SIDE, SURFACE, TRACK, WARN,
 };
 use std::cell::RefCell;
 use windows::Win32::Graphics::{
     Direct2D::{Common::*, *},
     Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
 };
-const SIDE: u32 = 0x161d38;
 const WHITE: u32 = 0xffffff;
 
 struct Layer {
@@ -242,7 +242,7 @@ impl Canvas<'_> {
         self.text(self.rect(154, y, 360, 16), label, 13, MUTED, false);
     }
     fn card(&self, y: i32, h: i32) {
-        self.rounded(self.rect(142, y + 1, 374, h), 0xe8edf6, 0xe8edf6, 16);
+        self.rounded(self.rect(142, y + 1, 374, h), SHADOW, SHADOW, 16);
         self.rounded(self.rect(142, y, 374, h), SURFACE, LINE, 16);
     }
     fn edit(&self, x: i32, y: i32, w: i32) {
@@ -302,17 +302,17 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
     let page = (flags & PAGE_MASK) as usize;
     c.fill(c.rect(0, 0, 534, 354), BG);
     c.fill(c.rect(0, 0, 124, 354), SIDE);
-    c.icon(c.rect(12, 12, 23, 23));
-    c.text(c.rect(41, 9, 80, 16), "HG Prism", 19, WHITE, false);
-    c.text(c.rect(41, 24, 80, 12), "设置中心", 13, 0xb2bfdd, false);
+    c.icon(c.rect(8, 6, 30, 30));
+    c.text(c.rect(41, 9, 80, 16), "AureSnap", 19, GOLD, false);
+    c.text(c.rect(41, 24, 80, 12), "设置中心", 13, 0xb6c9c6, false);
     for y in [42, 312] {
-        c.fill(c.rect(13, y, 98, 1), 0x2b3454);
+        c.fill(c.rect(13, y, 98, 1), 0x394854);
     }
     c.text(
         c.rect(14, 322, 96, 16),
         concat!("版本   ", env!("CARGO_PKG_VERSION")),
         13,
-        0xb2bfdd,
+        0xb6c9c6,
         false,
     );
     let subtitle = [
@@ -475,8 +475,8 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
         }
         _ => {
             c.card(43, 126);
-            c.icon(c.rect(158, 62, 34, 34));
-            c.text(c.rect(205, 64, 270, 19), "HG Prism   棱镜", 20, INK, false);
+            c.icon(c.rect(155, 55, 44, 44));
+            c.text(c.rect(205, 64, 270, 19), "AureSnap", 20, INK, false);
             c.text(
                 c.rect(205, 85, 257, 16),
                 concat!("Windows  ·  v", env!("CARGO_PKG_VERSION")),
@@ -485,7 +485,7 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
                 false,
             );
             c.label(113, "截图、标注、贴图与文字识别");
-            c.note(139, "MIT License   ·   HG Prism contributors");
+            c.note(139, "MIT License   ·   AureSnap contributors");
         }
     }
     c.fill(c.rect(124, 313, 410, 41), SURFACE);
@@ -527,9 +527,9 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
     let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
     let footer = matches!(id, 1 | 2 | RESET);
     let bg = if pressed {
-        0x3931a8
+        PRESSED
     } else if active {
-        BLUE
+        ACCENT
     } else if nav {
         SIDE
     } else if chosen {
@@ -542,7 +542,7 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
     let ink = if active || pressed {
         WHITE
     } else if nav {
-        0xd0d9f2
+        0xe0ebe6
     } else if chosen || id == RESET {
         LINK
     } else if matches!(id, OCR_CLEAR | TRANS_CLEAR) {
@@ -556,7 +556,7 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
     let edge = if nav || active || pressed || id == RESET {
         bg
     } else if chosen {
-        0xb8b2fa
+        SELECTED_EDGE
     } else {
         LINE
     };
@@ -570,9 +570,9 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
         let track = if pressed {
             MUTED
         } else if on {
-            BLUE
+            ACCENT
         } else {
-            0xb2bdd1
+            TRACK
         };
         let h = (12 * c.client.bottom / 354)
             .min(24 * c.dpi as i32 / 96)
@@ -608,7 +608,7 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
             c.rect(6, 0, 18, 24),
             glyph,
             18,
-            if active || pressed { WHITE } else { 0xa6b7e0 },
+            if active || pressed { GOLD } else { 0x99c7c0 },
         );
         c.text(c.rect(30, 0, 81, 24), PAGES[i], 15, ink, false);
     } else if matches!(id, THEME | FORMAT | TARGET | DELAY | ENGINE) {
@@ -632,9 +632,9 @@ pub(crate) unsafe fn action(hwnd: HWND, lp: LPARAM, primary: i32) -> isize {
     let (bg, ink) = if dis.itemState.0 & ODS_DISABLED.0 != 0 {
         (FIELD, MUTED)
     } else if dis.itemState.0 & ODS_SELECTED.0 != 0 {
-        (0x3931a8, WHITE)
+        (PRESSED, WHITE)
     } else if id == primary {
-        (BLUE, WHITE)
+        (ACCENT, WHITE)
     } else {
         (SURFACE, INK)
     };
@@ -682,13 +682,13 @@ fn direct2d_paints_native_surface() {
                 right: 75,
                 bottom: 45,
             },
-            BLUE,
+            ACCENT,
             LINE,
             10,
         );
         layer.target.EndDraw(None, None).unwrap();
         assert_eq!(GetPixel(dc, 1, 1), color(BG));
-        assert_eq!(GetPixel(dc, 40, 25), color(BLUE));
+        assert_eq!(GetPixel(dc, 40, 25), color(ACCENT));
         SelectObject(dc, old);
         let _ = DeleteObject(bitmap);
         let _ = DeleteDC(dc);

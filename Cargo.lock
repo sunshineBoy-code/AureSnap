@@ -9,6 +9,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "auresnap"
+version = "1.7.0"
+dependencies = [
+ "base64",
+ "jpeg-encoder",
+ "png",
+ "serde",
+ "serde_json",
+ "toml",
+ "toml_edit",
+ "windows",
+]
+
+[[package]]
 name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -66,20 +80,6 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
-
-[[package]]
-name = "hg-prism"
-version = "1.6.0"
-dependencies = [
- "base64",
- "jpeg-encoder",
- "png",
- "serde",
- "serde_json",
- "toml",
- "toml_edit",
- "windows",
-]
 
 [[package]]
 name = "indexmap"

@@ -1,6 +1,6 @@
 //! Build script that embeds `assets/hg_prism.ico` (RT_GROUP_ICON ID=1 + RT_ICON IDs 1..=N)
 //! and Windows `VS_VERSION_INFO` (RT_VERSION ID=1) into a native x86_64 COFF `.rsrc` object
-//! file linked into `HGPrism.exe`, with zero external resource-compiler dependencies.
+//! file linked into `AureSnap.exe`, with zero external resource-compiler dependencies.
 
 use std::env;
 use std::fs;
@@ -149,15 +149,15 @@ fn build_version_info() -> Vec<u8> {
 
     let version = concat!(env!("CARGO_PKG_VERSION"), ".0");
     let entries = [
-        ("ProductName", "HG Prism"),
+        ("ProductName", "AureSnap"),
         (
             "FileDescription",
-            "HG Prism — 极速原生截图·贴图·OCR·长截图·翻译工具",
+            "AureSnap — 极速原生截图·贴图·OCR·长截图·翻译工具",
         ),
         ("FileVersion", version),
         ("ProductVersion", version),
-        ("OriginalFilename", "HGPrism.exe"),
-        ("InternalName", "HGPrism"),
+        ("OriginalFilename", "AureSnap.exe"),
+        ("InternalName", "AureSnap"),
     ];
     for (i, (k, v)) in entries.iter().enumerate() {
         let child = build_version_string_node(k, v);
@@ -460,6 +460,11 @@ fn main() {
 
     let coff_obj = build_coff_rsrc_object(groups);
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let fallback = frames
+        .iter()
+        .find(|f| f.width == 32 && f.height == 32)
+        .expect("tray fallback requires a 32x32 icon");
+    fs::write(out_dir.join("tray.dib"), &fallback.data).expect("write fallback icon");
     let out_path: PathBuf = Path::new(&out_dir).join("jietu_res.o");
     fs::write(&out_path, &coff_obj)
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));

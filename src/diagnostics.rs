@@ -25,7 +25,7 @@ fn log(details: std::fmt::Arguments<'_>) {
             .as_secs();
         let _ = writeln!(
             file,
-            "{time} HG Prism {} {details}",
+            "{time} AureSnap {} {details}",
             env!("CARGO_PKG_VERSION")
         );
     }

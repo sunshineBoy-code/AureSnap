@@ -2029,7 +2029,7 @@ pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
     let mut bgra = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec() };
 
     // GDI text rendering zeros the alpha byte on touched pixels; restore full opacity first,
-    // then paint the top #38BDF8 accent bar, #334155 rounded border, and smooth outer corners.
+    // then paint the top #59D2B7 accent bar, #334155 rounded border, and smooth outer corners.
     let w_f = card_w as f32;
     let h_f = card_h as f32;
     for y in 0..card_h as usize {
@@ -2048,10 +2048,10 @@ pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
 
             let outer_cov = (0.5 - d).clamp(0.0, 1.0);
             if y < ACCENT_BAR_H as usize {
-                // Top accent bar (#38BDF8 -> BGRA: 0xF8, 0xBD, 0x38)
-                bgra[idx] = 0xF8;
-                bgra[idx + 1] = 0xBD;
-                bgra[idx + 2] = 0x38;
+                // Top accent bar (#59D2B7 -> BGRA: 0xB7, 0xD2, 0x59)
+                bgra[idx] = 0xB7;
+                bgra[idx + 1] = 0xD2;
+                bgra[idx + 2] = 0x59;
                 bgra[idx + 3] = (outer_cov * 255.0).round() as u8;
             } else if d >= -1.0 {
                 // Crisp 1px rounded slate border (#334155 -> BGRA: 0x55, 0x41, 0x33)
@@ -2244,11 +2244,11 @@ mod tests {
         assert!(img.height >= 56 && img.height <= 900);
         assert_eq!(img.bgra.len(), (img.width as usize) * (img.height as usize) * 4);
 
-        // Top accent bar near center should be #38BDF8.
+        // Top accent bar near center should be #59D2B7.
         let accent = img
             .sample_pixel((img.width / 2) as i32, 1)
             .expect("accent pixel");
-        assert_eq!(accent, ColorRgba::new(0x38, 0xBD, 0xF8, 0xFF));
+        assert_eq!(accent, ColorRgba::new(0x59, 0xD2, 0xB7, 0xFF));
 
         // Text body region must contain bright rendered glyph pixels (#F8FAFC blended over #1E2430)
         // with full opacity (not alpha-zeroed by GDI).
