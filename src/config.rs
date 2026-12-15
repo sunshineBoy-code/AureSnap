@@ -53,9 +53,25 @@ pub struct AppConfig {
     pub deepl_api_key: String,
     pub scroll_max_frames: usize,
     pub scroll_delay_ms: u32,
+    #[serde(deserialize_with = "deserialize_update_repo")]
     pub update_repo: String,
     pub update_manifest_url: String,
     pub auto_check_updates: bool,
+}
+
+const DEFAULT_UPDATE_REPO: &str = "sunshineBoy-code/AureSnap";
+
+// Both startup and manual update checks deserialize config.toml.
+fn deserialize_update_repo<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let repo = String::deserialize(de)?;
+    let slug = repo.trim();
+    if slug.eq_ignore_ascii_case("sunshineBoy-code/hg-prism")
+        || slug.eq_ignore_ascii_case("sunshineBoy-code/hg-jietu")
+    {
+        Ok(DEFAULT_UPDATE_REPO.to_owned())
+    } else {
+        Ok(repo)
+    }
 }
 
 impl Default for AppConfig {
@@ -100,7 +116,7 @@ impl Default for AppConfig {
             deepl_api_key: String::new(),
             scroll_max_frames: 30,
             scroll_delay_ms: 260,
-            update_repo: "sunshineBoy-code/hg-prism".to_string(),
+            update_repo: DEFAULT_UPDATE_REPO.to_string(),
             update_manifest_url: String::new(),
             auto_check_updates: true,
         }
@@ -373,6 +389,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_legacy_official_update_repos_are_migrated() {
+        for (repo, expected) in [
+            ("sunshineBoy-code/hg-prism", DEFAULT_UPDATE_REPO),
+            (" SUNSHINEBOY-CODE/HG-JIETU ", DEFAULT_UPDATE_REPO),
+            ("other/hg-prism", "other/hg-prism"),
+            ("", ""),
+        ] {
+            let cfg: AppConfig = toml::from_str(&format!("update_repo = '{repo}'")).unwrap();
+            assert_eq!(cfg.update_repo, expected);
+        }
+    }
+
+    #[test]
     fn default_config_values() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.theme, "system");
@@ -404,7 +433,7 @@ mod tests {
         assert_eq!(cfg.deepl_api_key, "");
         assert_eq!(cfg.scroll_max_frames, 30);
         assert_eq!(cfg.scroll_delay_ms, 260);
-        assert_eq!(cfg.update_repo, "sunshineBoy-code/hg-prism");
+        assert_eq!(cfg.update_repo, "sunshineBoy-code/AureSnap");
         assert_eq!(cfg.update_manifest_url, "");
         assert!(cfg.auto_check_updates);
     }
@@ -467,7 +496,7 @@ mod tests {
         assert_eq!(partial.deepl_api_key, "");
         assert_eq!(partial.scroll_max_frames, 30);
         assert_eq!(partial.scroll_delay_ms, 260);
-        assert_eq!(partial.update_repo, "sunshineBoy-code/hg-prism");
+        assert_eq!(partial.update_repo, "sunshineBoy-code/AureSnap");
         assert_eq!(partial.update_manifest_url, "");
         assert!(partial.auto_check_updates);
 
