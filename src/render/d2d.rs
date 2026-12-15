@@ -76,6 +76,7 @@ pub struct D2DRenderer {
     pub ui_tooltip_format: IDWriteTextFormat,
     pub round_stroke: ID2D1StrokeStyle,
     annotation_font_cache: Option<(u32, IDWriteTextFormat)>,
+    step_number_font_cache: Option<(u32, IDWriteTextFormat)>,
 }
 
 impl D2DRenderer {
@@ -211,6 +212,7 @@ impl D2DRenderer {
                 ui_tooltip_format,
                 round_stroke,
                 annotation_font_cache: None,
+                step_number_font_cache: None,
             })
         }
     }
@@ -310,6 +312,36 @@ impl D2DRenderer {
                 .map_err(|e| format!("CreateTextFormat (annotation) failed: {e}"))?
         };
         self.annotation_font_cache = Some((key, fmt.clone()));
+        Ok(fmt)
+    }
+
+    /// Returns a cached centered bold `IDWriteTextFormat` for step-number badges at `font_size`.
+    pub fn step_number_text_format(&mut self, font_size: f32) -> Result<IDWriteTextFormat, String> {
+        let clamped = font_size.clamp(8.0, 128.0);
+        let key = (clamped * 10.0).round() as u32;
+        if let Some((cached_key, ref fmt)) = self.step_number_font_cache {
+            if cached_key == key {
+                return Ok(fmt.clone());
+            }
+        }
+        let fmt = unsafe {
+            let fmt = self
+                .dwrite
+                .CreateTextFormat(
+                    w!("Microsoft YaHei UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    clamped,
+                    w!("zh-cn"),
+                )
+                .map_err(|e| format!("CreateTextFormat (step_number) failed: {e}"))?;
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt
+        };
+        self.step_number_font_cache = Some((key, fmt.clone()));
         Ok(fmt)
     }
 

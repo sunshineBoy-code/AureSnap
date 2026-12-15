@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     GetSystemMetrics, LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
     TrackPopupMenu, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    MF_GRAYED, MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WM_NULL,
 };
 
@@ -52,6 +52,7 @@ pub const HOTKEY_ID_PIN: i32 = 2;
 pub const HOTKEY_ID_SCROLL: i32 = 3;
 
 /// Tray context menu command IDs.
+pub const IDM_REPEAT: u32 = 1014;
 pub const IDM_CAPTURE: u32 = 1001;
 pub const IDM_PIN_CLIPBOARD: u32 = 1002;
 pub const IDM_DISABLE_CLICKTHROUGH: u32 = 1003;
@@ -191,6 +192,7 @@ pub fn show_tray_context_menu_with_config(
     hwnd: HWND,
     autostart_checked: bool,
     config: &AppConfig,
+    can_repeat: bool,
 ) {
     let capture_label = if matches!(config.capture_delay_secs, 3 | 5 | 10) {
         to_wide_null(&format!(
@@ -213,6 +215,13 @@ pub fn show_tray_context_menu_with_config(
             MF_STRING,
             IDM_CAPTURE as usize,
             PCWSTR(capture_label.as_ptr()),
+        );
+        let repeat_flags = MF_STRING | if can_repeat { windows::Win32::UI::WindowsAndMessaging::MF_ENABLED } else { MF_GRAYED };
+        let _ = AppendMenuW(
+            hmenu,
+            repeat_flags,
+            IDM_REPEAT as usize,
+            w!("重复上次截图区域"),
         );
         let _ = AppendMenuW(
             hmenu,
@@ -310,7 +319,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 /// Displays the Chinese tray context menu at the current cursor position with an explicit
 /// autostart check state, using default hotkey labels.
 pub fn show_tray_context_menu_with_state(hwnd: HWND, autostart_checked: bool) {
-    show_tray_context_menu_with_config(hwnd, autostart_checked, &AppConfig::default());
+    show_tray_context_menu_with_config(hwnd, autostart_checked, &AppConfig::default(), false);
 }
 
 /// Formats the tray menu label for checking application updates using the package version.
@@ -321,7 +330,7 @@ fn check_update_menu_label() -> String {
 /// Displays the Chinese tray context menu at the current cursor position, querying the
 /// current Windows autostart registry state automatically.
 pub fn show_tray_context_menu(hwnd: HWND) {
-    show_tray_context_menu_with_state(hwnd, is_autostart_enabled());
+    show_tray_context_menu_with_config(hwnd, is_autostart_enabled(), &AppConfig::default(), false);
 }
 
 /// Returns `true` if `HGPrism` is registered under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.

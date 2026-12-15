@@ -133,15 +133,19 @@ impl ScrollStitcher {
             let (a, b) = if up { (&frame, prev) } else { (prev, &frame) };
             find_best_shift(a, b, sticky_top, sticky_bottom, &coarse_cols, &fine_cols)
         };
-        // The first successful movement fixes the growing edge until fully undone.
-        let matched = shift(self.upward).map(|dy| (self.upward, dy)).or_else(|| {
-            if self.frame_count == 1 {
-                shift(!self.upward).map(|dy| (!self.upward, dy))
-            } else {
-                None
+        // Before locking the growing edge, check whether a near-repeat in the
+        // preferred direction hides a better match in the opposite direction.
+        let mut up = self.upward;
+        let mut matched = shift(up);
+        if self.frame_count == 1 && !matches!(matched, Some((_, 0.0))) {
+            if let Some(other) = shift(!up) {
+                if matched.is_none_or(|(_, error)| other.1 < error) {
+                    up = !up;
+                    matched = Some(other);
+                }
             }
-        });
-        if let Some((up, dy)) = matched {
+        }
+        if let Some((dy, _)) = matched {
             self.upward = up;
             let remaining = self.max_height.saturating_sub(self.total_height);
             if remaining == 0 {
@@ -468,7 +472,7 @@ fn find_best_shift(
     sticky_bottom: u32,
     coarse_cols: &[usize; COARSE_COLS],
     fine_cols: &[usize; FINE_COLS],
-) -> Option<u32> {
+) -> Option<(u32, f64)> {
     let h = prev.height;
     let content_end = h.saturating_sub(sticky_bottom);
     let content_h = content_end.saturating_sub(sticky_top);
@@ -603,7 +607,7 @@ fn find_best_shift(
         }
     }
 
-    best.map(|(dy, _, _)| dy)
+    best.map(|(dy, error, _)| (dy, error))
 }
 
 #[cfg(test)]
@@ -926,6 +930,39 @@ mod tests {
         }
         assert!(!s.undo_last());
         assert_eq!(s.dimensions(), (96, 4700));
+    }
+
+    #[test]
+    fn near_repeating_rows_do_not_lock_the_wrong_scroll_direction() {
+        // The opposite direction has a plausible 96px shift, but 24px is exact.
+        // Replay both desktop selection sizes without opening a visible window.
+        for (width, height) in [(180, 80), (1896, 1008)] {
+            let mut doc = Vec::with_capacity((width * (height + 48) * 4) as usize);
+            for y in 8u32..8 + height + 48 {
+                let [r, g, b, _] = y.wrapping_mul(2654435761).to_le_bytes();
+                for _ in 0..width {
+                    doc.extend_from_slice(&[b, g, r, 255]);
+                }
+            }
+            for up in [true, false] {
+                let mut s = ScrollStitcher::default();
+                s.set_upward(!up);
+                let frame = |y| slice_frame(&doc, width, y, height, 0, 0);
+                let first = if up { 48 } else { 0 };
+                assert_eq!(s.push_frame(frame(first)), StitchOutcome::FirstFrame);
+                assert_eq!(s.push_frame(frame(first)), StitchOutcome::Unchanged);
+                for (offset, added) in [(24, 24), (48 - first, 48)] {
+                    assert_eq!(
+                        s.push_frame(frame(offset)),
+                        StitchOutcome::Appended { dy: 24, total_height: height + added }
+                    );
+                    assert_eq!(s.upward(), up);
+                    assert_eq!(s.push_frame(frame(offset)), StitchOutcome::Unchanged);
+                }
+                assert_eq!(s.frame_count(), 3);
+                assert!(s.pixels() == doc, "{width}x{height}, up={up}");
+            }
+        }
     }
 
     #[test]

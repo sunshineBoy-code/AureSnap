@@ -12,6 +12,8 @@ pub mod pin;
 pub mod platform;
 pub mod render;
 pub mod scroll;
+#[cfg(test)]
+mod stress_tests;
 pub mod translate;
 pub mod types;
 pub mod ui;
@@ -54,7 +56,8 @@ use crate::pin::PinManager;
 use crate::platform::tray::{
     TrayIcon, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_SCROLL, IDM_AUTOSTART, IDM_CAPTURE,
     IDM_CHECK_UPDATE, IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_HOTKEY_SETTINGS,
-    IDM_OPEN_CONFIG, IDM_PIN_CLIPBOARD, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE, WM_TRAY_ICON,
+    IDM_OPEN_CONFIG, IDM_PIN_CLIPBOARD, IDM_REPEAT, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE,
+    WM_TRAY_ICON,
 };
 use crate::platform::{clipboard, tray};
 use crate::scroll::ScrollCaptureAction;
@@ -142,6 +145,9 @@ struct ControllerState {
     pin_manager: PinManager,
     in_capture: bool,
     waiting_capture: bool,
+    capture_timer_id: usize,
+    pending_repeat: bool,
+    skip_tray_button_up: bool,
     update_in_progress: bool,
     shutting_down: Arc<AtomicBool>,
     taskbar_created_msg: u32,
@@ -641,43 +647,71 @@ fn trigger_scroll_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
     }
 }
 
-const CAPTURE_TIMER: usize = 710;
-
 fn trigger_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
+    request_capture(hwnd, cell, false);
+}
+
+fn request_capture(hwnd: HWND, cell: &RefCell<ControllerState>, repeat: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
     let Ok(mut state) = cell.try_borrow_mut() else {
         return;
     };
+    if state.in_capture {
+        return;
+    }
     if state.waiting_capture {
+        if repeat {
+            state.pending_repeat = true;
+            drop(state);
+            tray::show_balloon_tip(hwnd, "HG Prism", "倒计时结束后将重复上次截图区域");
+            return;
+        }
         unsafe {
-            let _ = KillTimer(hwnd, CAPTURE_TIMER);
+            let _ = KillTimer(hwnd, state.capture_timer_id);
         }
         state.waiting_capture = false;
+        state.pending_repeat = false;
         drop(state);
         tray::show_balloon_tip(hwnd, "HG Prism", "已取消延迟截图");
         return;
     }
-    if state.in_capture {
-        return;
-    }
     let delay = state.config.capture_delay_secs;
     if matches!(delay, 3 | 5 | 10) {
-        state.waiting_capture = unsafe { SetTimer(hwnd, CAPTURE_TIMER, delay * 1000, None) } != 0;
-        if !state.waiting_capture {
+        // KillTimer does not remove WM_TIMER messages already in the queue.
+        state.capture_timer_id = state.capture_timer_id.wrapping_add(1).max(1);
+        let timer = unsafe { SetTimer(hwnd, state.capture_timer_id, delay * 1000, None) };
+        if timer != 0 {
+            state.waiting_capture = true;
+            state.pending_repeat = repeat;
+        } else {
+            drop(state);
             tray::show_balloon_tip(hwnd, "延迟截图失败", "无法启动计时器");
         }
         return;
     }
     drop(state);
-    capture_now(hwnd, cell);
+    capture_now(hwnd, cell, repeat);
 }
 
-fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
+fn trigger_repeat_capture(hwnd: HWND, cell: &RefCell<ControllerState>) {
+    if !overlay::has_last_region() {
+        tray::show_balloon_tip(hwnd, "无法重复截图", "没有可用的上次截图区域");
+        return;
+    }
+    request_capture(hwnd, cell, true);
+}
+
+fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>, repeat: bool) {
+    // Observe dispatch in timer tests without capturing the user's desktop.
+    #[cfg(test)]
+    if tests::record_capture_request(repeat) {
+        return;
+    }
     let cfg = {
         let Ok(mut state) = cell.try_borrow_mut() else {
             return;
         };
-        if state.in_capture {
+        if state.in_capture || state.waiting_capture {
             return;
         }
         state.in_capture = true;
@@ -687,9 +721,13 @@ fn capture_now(hwnd: HWND, cell: &RefCell<ControllerState>) {
     // Snapshot windows and capture desktop before creating the overlay window,
     // with no RefCell borrow held across the modal overlay message loop.
     let detector = WindowDetector::snapshot(None);
-    let action = match capture::capture_virtual_screen()
-        .and_then(|screen| overlay::run_capture_overlay(screen, detector, &cfg))
-    {
+    let action = match capture::capture_virtual_screen().and_then(|screen| {
+        if repeat {
+            overlay::repeat_capture(screen, detector, &cfg)
+        } else {
+            overlay::run_capture_overlay(screen, detector, &cfg)
+        }
+    }) {
         Ok(action) => action,
         Err(err) => {
             tray::show_balloon_tip(hwnd, "无法启动截图", &err);
@@ -979,7 +1017,7 @@ unsafe extern "system" fn controller_wnd_proc(
 
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        drop(Box::from_raw(state_ptr as *mut RefCell<ControllerState>));
+        // The outer message loop owns the state, including during nested modal dispatch.
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
@@ -1017,13 +1055,19 @@ unsafe extern "system" fn controller_wnd_proc(
             ui::theme::refresh();
             LRESULT(0)
         }
-        windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == CAPTURE_TIMER => {
-            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, CAPTURE_TIMER);
-            let pending = cell.try_borrow_mut().is_ok_and(|mut state| {
-                std::mem::take(&mut state.waiting_capture)
-            });
-            if pending {
-                capture_now(hwnd, cell);
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER => {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            if !state.waiting_capture || wparam.0 != state.capture_timer_id {
+                return LRESULT(0);
+            }
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, wparam.0);
+            state.waiting_capture = false;
+            let repeat = std::mem::take(&mut state.pending_repeat);
+            if !state.in_capture {
+                drop(state);
+                capture_now(hwnd, cell, repeat);
             }
             LRESULT(0)
         }
@@ -1039,7 +1083,20 @@ unsafe extern "system" fn controller_wnd_proc(
         WM_TRAY_ICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => trigger_capture(hwnd, cell),
+                // The first button-up already handled the double click.
+                windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        state.skip_tray_button_up = event == WM_LBUTTONDBLCLK;
+                    }
+                }
+                WM_LBUTTONUP => {
+                    let skip = cell.try_borrow_mut().is_ok_and(|mut state| {
+                        std::mem::take(&mut state.skip_tray_button_up)
+                    });
+                    if !skip {
+                        trigger_capture(hwnd, cell);
+                    }
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     let cfg_opt = cell
                         .try_borrow()
@@ -1047,10 +1104,12 @@ unsafe extern "system" fn controller_wnd_proc(
                         .filter(|s| s.tray.is_some())
                         .map(|s| s.config.clone());
                     if let Some(cfg) = cfg_opt {
+                        let can_repeat = overlay::has_last_region();
                         tray::show_tray_context_menu_with_config(
                             hwnd,
                             tray::is_autostart_enabled(),
                             &cfg,
+                            can_repeat,
                         );
                     }
                 }
@@ -1073,6 +1132,7 @@ unsafe extern "system" fn controller_wnd_proc(
                         }
                     }
                 }
+                IDM_REPEAT => trigger_repeat_capture(hwnd, cell),
                 IDM_CAPTURE => trigger_capture(hwnd, cell),
                 IDM_SCROLL_CAPTURE => trigger_scroll_capture(hwnd, cell),
                 IDM_PIN_CLIPBOARD => pin_at_cursor(hwnd, cell, clipboard_pin_image()),
@@ -1165,6 +1225,40 @@ unsafe extern "system" fn controller_wnd_proc(
     }
 }
 
+// The caller must keep state alive until the window and all callbacks have finished.
+unsafe fn create_controller_window(state: &RefCell<ControllerState>) -> Option<HWND> {
+    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(controller_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: CONTROLLER_WINDOW_CLASS,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        return None;
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            CONTROLLER_WINDOW_CLASS,
+            w!("HG Prism"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            None,
+            hinstance,
+            Some(std::ptr::from_ref(state).cast()),
+        )
+    };
+
+    hwnd.ok().filter(|h| !h.is_invalid())
+}
+
 fn main() {
     diagnostics::install();
     // Wait for a replaced previous instance to exit and clean up any leftover `.old` binary
@@ -1195,67 +1289,30 @@ fn main() {
     };
 
     ui::theme::set(&cfg.theme);
-    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-    let wc = WNDCLASSEXW {
-        cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(controller_wnd_proc),
-        hInstance: hinstance.into(),
-        lpszClassName: CONTROLLER_WINDOW_CLASS,
-        ..Default::default()
-    };
-    if unsafe { RegisterClassExW(&wc) } == 0 {
-        return;
-    }
-
     let taskbar_created_msg = tray::register_taskbar_created_message();
     let shutting_down = Arc::new(AtomicBool::new(false));
 
-    let state = Box::new(RefCell::new(ControllerState {
+    let state = RefCell::new(ControllerState {
         config: cfg.clone(),
         tray: None,
         pin_manager: PinManager::new(),
         in_capture: false,
         waiting_capture: false,
+        capture_timer_id: 710,
+        pending_repeat: false,
+        skip_tray_button_up: false,
         update_in_progress: false,
         shutting_down: Arc::clone(&shutting_down),
         taskbar_created_msg,
-    }));
-    let state_ptr = Box::into_raw(state);
-
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            CONTROLLER_WINDOW_CLASS,
-            w!("HG Prism"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            HWND::default(),
-            None,
-            hinstance,
-            Some(state_ptr as *const c_void),
-        )
-    };
-
-    let hwnd = match hwnd {
-        Ok(h) if !h.is_invalid() => h,
-        _ => {
-            unsafe { drop(Box::from_raw(state_ptr)) };
-            return;
-        }
+    });
+    let Some(hwnd) = (unsafe { create_controller_window(&state) }) else {
+        return;
     };
 
     // Attach system tray icon, bind pin owner HWND, and register global hotkeys.
-    unsafe {
-        let cell = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<ControllerState>);
-        if let Ok(mut st) = cell.try_borrow_mut() {
-            st.pin_manager.set_owner(hwnd);
-            if let Ok(icon) = TrayIcon::new(hwnd) {
-                st.tray = Some(icon);
-            }
-        }
+    if let Ok(mut st) = state.try_borrow_mut() {
+        st.pin_manager.set_owner(hwnd);
+        st.tray = TrayIcon::new(hwnd).ok();
     }
     if config_error.is_none() && !cfg.capture_history && ui::history::cleanup_pending() {
         if let Err(err) = ui::history::clear() {
@@ -1283,6 +1340,14 @@ fn main() {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+    // Also detach on GetMessage failure or a WM_QUIT from another window.
+    unsafe {
+        if IsWindow(hwnd).as_bool()
+            && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == std::ptr::from_ref(&state) as isize
+        {
+            let _ = DestroyWindow(hwnd);
         }
     }
 }
@@ -1342,30 +1407,257 @@ mod tests {
         }
     }
 
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE, WM_TIMER};
+
+    thread_local! {
+        static REQUESTS: RefCell<Option<Vec<bool>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record_capture_request(repeat: bool) -> bool {
+        REQUESTS.with_borrow_mut(|requests| {
+            if let Some(list) = requests {
+                list.push(repeat);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    fn timer_state() -> RefCell<ControllerState> {
+        RefCell::new(ControllerState {
+            config: AppConfig { capture_delay_secs: 3, ..Default::default() },
+            tray: None,
+            pin_manager: PinManager::new(),
+            in_capture: false,
+            waiting_capture: false,
+            capture_timer_id: 710,
+            pending_repeat: false,
+            skip_tray_button_up: false,
+            update_in_progress: false,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            taskbar_created_msg: 0,
+        })
+    }
+
     #[test]
-    fn repeated_capture_shortcut_cancels_pending_timer() {
+    fn controller_exit_keeps_state_until_outer_dispatch_returns() {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_QUIT};
+        let state = timer_state();
+        let shutdown = state.borrow().shutting_down.clone();
+        unsafe {
+            let hwnd = create_controller_window(&state).unwrap();
+            SendMessageW(hwnd, WM_COMMAND, WPARAM(IDM_EXIT as usize), LPARAM(0));
+            assert!(!IsWindow(hwnd).as_bool());
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE).as_bool());
+        }
+        assert!(shutdown.load(Ordering::Acquire));
+        assert_eq!(Arc::strong_count(&shutdown), 2, "controller state released too early");
+        drop(state);
+        assert_eq!(Arc::strong_count(&shutdown), 1);
+    }
+
+    fn with_timer(test: impl FnOnce(HWND, &RefCell<ControllerState>)) {
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0,
                 HWND::default(), None, GetModuleHandleW(None).unwrap(), None,
             ).unwrap()
         };
-        let cell = RefCell::new(ControllerState {
-            config: AppConfig { capture_delay_secs: 3, ..Default::default() },
-            tray: None,
-            pin_manager: PinManager::new(),
-            in_capture: false,
-            waiting_capture: false,
-            update_in_progress: false,
-            shutting_down: Arc::new(AtomicBool::new(false)),
-            taskbar_created_msg: 0,
+        let cell = timer_state();
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, &cell as *const _ as isize); }
+        REQUESTS.set(Some(Vec::new()));
+        overlay::set_last_region_for_test(Some(types::RectI::new(0, 0, 10, 10)));
+        test(hwnd, &cell);
+        overlay::set_last_region_for_test(None);
+        REQUESTS.set(None);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    fn dispatch(hwnd: HWND, message: u32, id: usize) {
+        unsafe { controller_wnd_proc(hwnd, message, WPARAM(id), LPARAM(0)); }
+    }
+
+    fn check_requests(expected: &[bool]) {
+        REQUESTS.with_borrow(|requests| assert_eq!(requests.as_deref().unwrap(), expected));
+    }
+
+    #[test]
+    fn repeated_capture_shortcut_cancels_pending_timer() {
+        with_timer(|hwnd, cell| {
+            dispatch(hwnd, WM_COMMAND, IDM_CAPTURE as usize);
+            assert!(cell.borrow().waiting_capture);
+            let cancelled = cell.borrow().capture_timer_id;
+            dispatch(hwnd, WM_HOTKEY, HOTKEY_ID_CAPTURE as usize);
+            assert!(!cell.borrow().waiting_capture);
+            assert!(!cell.borrow().in_capture);
+            dispatch(hwnd, WM_TIMER, cancelled);
+            check_requests(&[]);
         });
-        trigger_capture(hwnd, &cell);
-        assert!(cell.borrow().waiting_capture);
-        trigger_capture(hwnd, &cell);
-        assert!(!cell.borrow().waiting_capture);
-        assert!(!cell.borrow().in_capture);
-        unsafe { DestroyWindow(hwnd).unwrap(); }
+    }
+
+    #[test]
+    fn trigger_repeat_capture_sets_repeat_intent_before_scheduling() {
+        with_timer(|hwnd, cell| {
+            dispatch(hwnd, WM_COMMAND, IDM_REPEAT as usize);
+            assert!(cell.borrow().waiting_capture);
+            assert!(cell.borrow().pending_repeat);
+            trigger_capture(hwnd, cell);
+            assert!(!cell.borrow().waiting_capture);
+            assert!(!cell.borrow().pending_repeat);
+            check_requests(&[]);
+        });
+    }
+
+    #[test]
+    fn tray_timer_old_message_cannot_consume_rearmed_capture() {
+        with_timer(|hwnd, cell| {
+            trigger_capture(hwnd, cell);
+            let old = cell.borrow().capture_timer_id;
+            trigger_capture(hwnd, cell);
+            trigger_repeat_capture(hwnd, cell);
+            let new = cell.borrow().capture_timer_id;
+            dispatch(hwnd, WM_TIMER, old);
+            assert!(cell.borrow().waiting_capture);
+            check_requests(&[]);
+            dispatch(hwnd, WM_TIMER, new);
+            check_requests(&[true]);
+        });
+    }
+
+    #[test]
+    fn tray_timer_busy_repeat_cannot_change_next_capture() {
+        with_timer(|hwnd, cell| {
+            cell.borrow_mut().in_capture = true;
+            trigger_repeat_capture(hwnd, cell);
+            cell.borrow_mut().in_capture = false;
+            trigger_capture(hwnd, cell);
+            let id = cell.borrow().capture_timer_id;
+            dispatch(hwnd, WM_TIMER, id);
+            check_requests(&[false]);
+        });
+    }
+
+    #[test]
+    fn tray_double_click_keeps_one_timer_and_next_click_can_cancel() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
+        with_timer(|hwnd, cell| {
+            let notify = |event: u32| unsafe {
+                controller_wnd_proc(hwnd, WM_TRAY_ICON, WPARAM(1), LPARAM(event as isize));
+            };
+            notify(WM_LBUTTONDOWN);
+            notify(WM_LBUTTONUP);
+            let first = cell.borrow().capture_timer_id;
+            notify(WM_LBUTTONDBLCLK);
+            notify(WM_LBUTTONUP);
+            assert!(cell.borrow().waiting_capture);
+            assert_eq!(cell.borrow().capture_timer_id, first);
+            notify(WM_LBUTTONDOWN);
+            notify(WM_LBUTTONUP);
+            assert!(!cell.borrow().waiting_capture);
+            check_requests(&[]);
+            cell.borrow_mut().config.capture_delay_secs = 0;
+            for event in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+                notify(event);
+            }
+            check_requests(&[false]);
+        });
+    }
+
+    #[test]
+    fn tray_repeat_without_history_does_not_replace_normal_timer() {
+        with_timer(|hwnd, cell| {
+            overlay::set_last_region_for_test(None);
+            dispatch(hwnd, WM_COMMAND, IDM_REPEAT as usize);
+            assert!(!cell.borrow().waiting_capture);
+            dispatch(hwnd, WM_COMMAND, IDM_CAPTURE as usize);
+            let id = cell.borrow().capture_timer_id;
+            dispatch(hwnd, WM_COMMAND, IDM_REPEAT as usize);
+            dispatch(hwnd, WM_TIMER, id);
+            check_requests(&[false]);
+        });
+    }
+
+    #[test]
+    fn tray_timer_real_expiry_dispatches_queued_repeat_only_once() {
+        real_timer_expiry(3, true);
+    }
+
+    #[test]
+    fn tray_timer_real_five_second_capture() {
+        real_timer_expiry(5, false);
+    }
+
+    #[test]
+    fn tray_timer_real_ten_second_capture() {
+        real_timer_expiry(10, false);
+    }
+
+    #[test]
+    #[ignore = "requires the Windows shell to register and remove test icons"]
+    fn stress_tray_icon_lifecycle() {
+        with_timer(|hwnd, _| {
+            crate::stress_tests::measure("tray", 100, || {
+                drop(TrayIcon::new(hwnd).unwrap());
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "requires the Windows shell and an interactive desktop for in-memory capture"]
+    fn native_tray_delay_opens_and_cancels_real_capture_overlay() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+        with_timer(|hwnd, cell| {
+            let _tray = TrayIcon::new(hwnd).unwrap();
+            let (x, y) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
+            overlay::set_last_region_for_test(Some(types::RectI::from_xywh(x + 20, y + 30, 160, 100)));
+            for repeat in [false, true] {
+                dispatch(hwnd, WM_COMMAND, if repeat { IDM_REPEAT } else { IDM_CAPTURE } as usize);
+                let msg = wait_for_timer(hwnd, 3);
+                REQUESTS.set(None);
+                overlay::CANCEL_ON_OPEN.set(true);
+                dispatch(hwnd, msg.message, msg.wParam.0);
+                let expected = repeat.then(|| types::RectI::from_xywh(20, 30, 160, 100));
+                assert_eq!(overlay::OPENED_SELECTION.take(), Some(expected));
+                let state = cell.borrow();
+                assert!(!state.in_capture && !state.waiting_capture && !state.pending_repeat);
+            }
+        });
+    }
+
+    fn wait_for_timer(hwnd: HWND, delay: u32) -> MSG {
+        let start = std::time::Instant::now();
+        let mut msg = MSG::default();
+        while !unsafe { PeekMessageW(&mut msg, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+            assert!(start.elapsed() < Duration::from_secs(u64::from(delay) + 4), "timer never fired");
+            thread::sleep(Duration::from_millis(10));
+        }
+        msg
+    }
+
+    fn real_timer_expiry(delay: u32, repeat: bool) {
+        with_timer(|hwnd, cell| {
+            cell.borrow_mut().config.capture_delay_secs = delay;
+            let start = std::time::Instant::now();
+            dispatch(hwnd, WM_COMMAND, IDM_CAPTURE as usize);
+            if repeat {
+                dispatch(hwnd, WM_COMMAND, IDM_REPEAT as usize);
+            }
+            assert_eq!(cell.borrow().pending_repeat, repeat);
+            check_requests(&[]);
+            let msg = wait_for_timer(hwnd, delay);
+            assert!(start.elapsed() >= Duration::from_millis(u64::from(delay) * 1000 - 100));
+            dispatch(hwnd, msg.message, msg.wParam.0);
+            assert!(!cell.borrow().waiting_capture);
+            assert!(!cell.borrow().pending_repeat);
+            check_requests(&[repeat]);
+            dispatch(hwnd, msg.message, msg.wParam.0);
+            check_requests(&[repeat]);
+        });
     }
 
     #[test]

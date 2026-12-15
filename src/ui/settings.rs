@@ -906,6 +906,25 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "native dialog resource stress"]
+    fn stress_settings_dialog() {
+        let cfg = AppConfig::default();
+        let data = template();
+        crate::stress_tests::measure("settings", 200, || unsafe {
+            let hwnd = CreateDialogIndirectParamW(
+                windows::Win32::Foundation::HINSTANCE::default(),
+                data.as_ptr().cast(),
+                HWND::default(),
+                Some(dialog),
+                LPARAM(&cfg as *const AppConfig as isize),
+            ).unwrap();
+            SendMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+            DestroyWindow(hwnd).unwrap();
+            INITIAL.with(|cache| assert!(!cache.borrow().contains_key(&(hwnd.0 as usize))));
+        });
+    }
+
+    #[test]
     fn native_dialog_round_trip_and_validation() {
         let cfg = AppConfig {
             capture_delay_secs: 5,

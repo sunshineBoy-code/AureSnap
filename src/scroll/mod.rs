@@ -384,6 +384,18 @@ pub(crate) fn compute_control_bar_rect(
     RectI::from_xywh(centered_x, vs.top + 12, bar_w, bar_h)
 }
 
+// Never silently include the floating controls when no free space is available.
+fn exclude_overlapping_bar(hwnd: HWND, bar: RectI, region: RectI) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+    if bar.intersect(&region).is_empty() {
+        return Ok(());
+    }
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }
+        .map_err(|_| "无法从截图中排除工具栏，请缩小选区，为工具栏留出空间。".to_string())
+}
+
 fn format_status_text(
     mode: ScrollMode,
     frame_count: usize,
@@ -629,6 +641,14 @@ pub fn run_scroll_capture(
         )
     });
 
+    // Wait for the selection overlay to leave the desktop, then capture before
+    // the first wheel event can move the content. Timers retry failed captures.
+    let mut stitcher = ScrollStitcher::new(ScrollStitcher::DEFAULT_MAX_HEIGHT);
+    if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok() {
+        if let Ok(frame) = crate::capture::capture_region(region) {
+            stitcher.push_frame(frame);
+        }
+    }
     let border_rect = compute_border_window_rect(region);
 
     // 1. Create the click-through outer border frame window.
@@ -682,13 +702,12 @@ pub fn run_scroll_capture(
         ui,
         font_status,
         font_btn,
-        stitcher: Some(ScrollStitcher::new(ScrollStitcher::DEFAULT_MAX_HEIGHT)),
+        manual_ticks: if stitcher.frame_count() == 0 { 2 } else { 0 },
+        stitcher: Some(stitcher),
         mode: ScrollMode::Manual,
         delay_ms,
         max_frames,
         next_auto: std::time::Instant::now(),
-        // Let the selection overlay disappear before sampling the first frame.
-        manual_ticks: 2,
         pointer_active: false,
         preview: HWND::default(),
         capture_failures: 0,
@@ -731,6 +750,16 @@ pub fn run_scroll_capture(
             return Err(format!("CreateWindowExW (scroll bar) failed: {e}"));
         }
     };
+
+    if let Err(err) = exclude_overlapping_bar(bar_hwnd, bar_rect, region) {
+        unsafe {
+            SetWindowLongPtrW(bar_hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(bar_hwnd);
+            let _ = DestroyWindow(border_hwnd);
+            drop(Box::from_raw(state_ptr));
+        }
+        return Err(err);
+    }
 
     let preview_hwnd = unsafe {
         preview::create(hinstance, bar_hwnd, region, bar_rect, virtual_screen, state_ptr)
@@ -1102,6 +1131,13 @@ fn on_scroll_timer(bar_hwnd: HWND, cell: &RefCell<ScrollController>) {
                     .unwrap_or(StitchOutcome::Unchanged);
 
                 let frames = st.stitcher.as_ref().map(|s| s.frame_count()).unwrap_or(0);
+                #[cfg(test)]
+                {
+                    if desktop_test::FRAMES.get() != frames {
+                        eprintln!("{outcome:?} upward={:?}", st.stitcher.as_ref().map(ScrollStitcher::upward));
+                    }
+                    desktop_test::FRAMES.set(frames);
+                }
 
                 if matches!(
                     outcome,
@@ -1721,6 +1757,41 @@ mod tests {
         let bar_right = compute_control_bar_rect(tall_left, vs, BAR_WIDTH, BAR_HEIGHT);
         assert!(bar_right.intersect(&tall_left).is_empty());
         assert!(bar_right.left >= tall_left.right + BORDER_THICKNESS);
+    }
+
+    #[test]
+    fn overlapping_bar_requires_capture_exclusion() {
+        let screen = RectI::from_xywh(0, 0, 1920, 1032);
+        let bar = compute_control_bar_rect(screen, screen, BAR_WIDTH, BAR_HEIGHT);
+        let outside = RectI::from_xywh(128, 128, 180, 80);
+        assert!(exclude_overlapping_bar(HWND::default(), bar, outside).is_ok());
+        assert!(exclude_overlapping_bar(HWND::default(), bar, screen).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires Windows desktop composition, window remains hidden"]
+    fn hidden_scroll_bar_has_exclusion_affinity() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+        unsafe {
+            let instance = HINSTANCE::from(GetModuleHandleW(None).unwrap());
+            register_scroll_window_classes(instance).unwrap();
+            let screen = RectI::from_xywh(0, 0, 1920, 1032);
+            let bar = compute_control_bar_rect(screen, screen, BAR_WIDTH, BAR_HEIGHT);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                BAR_WINDOW_CLASS, w!(""), WS_POPUP, bar.left, bar.top, bar.width(), bar.height(),
+                None, None, instance, None,
+            ).unwrap();
+            let result = exclude_overlapping_bar(hwnd, bar, screen);
+            let mut affinity = 0;
+            let read = GetWindowDisplayAffinity(hwnd, &mut affinity);
+            DestroyWindow(hwnd).unwrap();
+            result.unwrap();
+            read.unwrap();
+            assert_eq!(affinity, WDA_EXCLUDEFROMCAPTURE.0);
+        }
     }
 
     #[test]
