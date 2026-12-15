@@ -12,7 +12,7 @@ use std::thread;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, FillRect, GetMonitorInfoW, MonitorFromPoint, CLEARTYPE_QUALITY,
+    CreateFontW, DeleteObject, GetMonitorInfoW, MonitorFromPoint, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
     HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
 };
@@ -1224,11 +1224,7 @@ unsafe extern "system" fn result_wnd_proc(
         }
         WM_ERASEBKGND => {
             let dc = HDC(wparam.0 as _);
-            FillRect(
-                dc,
-                &theme::bounds(hwnd),
-                theme::brush(dc, theme::BG, theme::INK),
-            );
+            theme::backdrop(hwnd, dc);
             LRESULT(1)
         }
         WM_CTLCOLORBTN | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
@@ -1241,7 +1237,7 @@ unsafe extern "system" fn result_wnd_proc(
                 || ctrl == st.ocr_edit
                 || ctrl == st.trans_edit;
             let bg = if field { theme::SURFACE } else { theme::BG };
-            LRESULT(theme::brush(dc, bg, theme::INK).0 as isize)
+            LRESULT(theme::brush(dc, bg, if field { theme::INK } else { theme::LINK }).0 as isize)
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {

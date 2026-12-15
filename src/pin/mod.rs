@@ -62,7 +62,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{self, AppConfig};
 use crate::ocr::{self, OcrLineBox};
 use crate::platform::{clipboard, tray};
+use crate::render::d2d::color_to_d2d;
 use crate::types::CapturedImage;
+use crate::ui::theme;
 
 mod session;
 
@@ -639,39 +641,19 @@ impl PinWindowState {
         }
         .map_err(|e| format!("CreateBitmap failed: {e}"))?;
 
-        let border_color = D2D1_COLOR_F {
-            r: 0.22,
-            g: 0.74,
-            b: 0.97,
-            a: 0.92,
-        };
+        let border_color = color_to_d2d(theme::rgba(theme::RIM, 255));
         let border_brush = unsafe { rt.CreateSolidColorBrush(&border_color, None) }
             .map_err(|e| format!("CreateSolidColorBrush (border) failed: {e}"))?;
 
-        let hud_bg_color = D2D1_COLOR_F {
-            r: 15.0 / 255.0,
-            g: 23.0 / 255.0,
-            b: 42.0 / 255.0,
-            a: 0.82,
-        };
+        let hud_bg_color = color_to_d2d(theme::rgba(theme::SURFACE, 245));
         let hud_bg_brush = unsafe { rt.CreateSolidColorBrush(&hud_bg_color, None) }
             .map_err(|e| format!("CreateSolidColorBrush (hud bg) failed: {e}"))?;
 
-        let hud_text_color = D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 1.0,
-        };
+        let hud_text_color = color_to_d2d(theme::rgba(theme::INK, 255));
         let hud_text_brush = unsafe { rt.CreateSolidColorBrush(&hud_text_color, None) }
             .map_err(|e| format!("CreateSolidColorBrush (hud text) failed: {e}"))?;
 
-        let sel_highlight_color = D2D1_COLOR_F {
-            r: 56.0 / 255.0,
-            g: 189.0 / 255.0,
-            b: 248.0 / 255.0,
-            a: 0.36,
-        };
+        let sel_highlight_color = color_to_d2d(crate::types::ColorRgba::new(18, 197, 170, 95));
         let sel_highlight_brush = unsafe { rt.CreateSolidColorBrush(&sel_highlight_color, None) }
             .map_err(|e| format!("CreateSolidColorBrush (sel highlight) failed: {e}"))?;
 
@@ -727,35 +709,11 @@ impl PinWindowState {
         );
 
         let (border_color, border_width) = if self.collapsed {
-            (
-                D2D1_COLOR_F {
-                    r: 56.0 / 255.0,
-                    g: 189.0 / 255.0,
-                    b: 248.0 / 255.0,
-                    a: 0.96,
-                },
-                2.0f32,
-            )
+            (theme::rgba(theme::RIM, 255), 2.0)
         } else if self.is_focused {
-            (
-                D2D1_COLOR_F {
-                    r: 56.0 / 255.0,
-                    g: 189.0 / 255.0,
-                    b: 248.0 / 255.0,
-                    a: 0.92,
-                },
-                1.5f32,
-            )
+            (theme::rgba(theme::PRIMARY, 245), 1.5)
         } else {
-            (
-                D2D1_COLOR_F {
-                    r: 100.0 / 255.0,
-                    g: 116.0 / 255.0,
-                    b: 139.0 / 255.0,
-                    a: 0.80,
-                },
-                1.5f32,
-            )
+            (theme::rgba(theme::LINE, 210), 1.5)
         };
 
         unsafe {
@@ -808,7 +766,7 @@ impl PinWindowState {
                 }
             }
 
-            border_brush.SetColor(&border_color);
+            border_brush.SetColor(&color_to_d2d(border_color));
             let inset = border_width * 0.5;
             let border_rect = D2D_RECT_F {
                 left: inset,
@@ -826,6 +784,8 @@ impl PinWindowState {
                 self.hud_text_format.as_ref(),
             ) {
                 if cw >= 40.0 && ch >= 24.0 {
+                    hud_bg.SetColor(&color_to_d2d(theme::rgba(theme::SURFACE, 245)));
+                    hud_fg.SetColor(&color_to_d2d(theme::rgba(theme::INK, 255)));
                     let wide: Vec<u16> = hud_str.encode_utf16().collect();
                     let max_text_w = (cw - 24.0).max(20.0);
                     let measured_w = self
@@ -1379,6 +1339,10 @@ unsafe extern "system" fn pin_wnd_proc(
     let cell = &pin.state;
 
     match msg {
+        theme::CHANGED => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
@@ -1877,7 +1841,7 @@ fn rounded_rect_sdf(px: f32, py: f32, w: f32, h: f32, radius: f32) -> f32 {
     outside + inside - r
 }
 
-/// Renders plain multi-line Chinese/English text into a styled dark-slate rounded note card
+/// Renders plain multi-line Chinese/English text into a themed rounded note card
 /// suitable for pinning onto the screen or copying/saving as an image.
 pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
     const PADDING_X: i32 = 16;
@@ -1993,16 +1957,17 @@ pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
     let pixel_count = (card_w as usize) * (card_h as usize);
     let byte_len = pixel_count * 4;
 
-    // Pre-fill DIB with #1E2430 (BGRA: 0x30, 0x24, 0x1E, 0xFF) so GDI anti-aliasing
-    // blends text cleanly against the dark-slate card background.
+    // A text pin is a snapshot: keep its appearance when copied or saved.
+    let bgra_color = |token| {
+        let px = theme::rgba(token, 255);
+        [px.b, px.g, px.r, px.a]
+    };
+    let paper = bgra_color(theme::SURFACE);
+    let jade = bgra_color(theme::PRIMARY);
+    let rim = bgra_color(theme::RIM);
     unsafe {
         let dst_slice = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
-        for px in dst_slice.as_chunks_mut::<4>().0 {
-            px[0] = 0x30;
-            px[1] = 0x24;
-            px[2] = 0x1E;
-            px[3] = 0xFF;
-        }
+        dst_slice.as_chunks_mut::<4>().0.fill(paper);
     }
 
     let mut draw_wide: Vec<u16> = working.encode_utf16().collect();
@@ -2015,8 +1980,7 @@ pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
 
     unsafe {
         let _ = SetBkMode(mem_dc, TRANSPARENT);
-        // #F8FAFC in Win32 COLORREF (0x00BBGGRR)
-        let _ = SetTextColor(mem_dc, COLORREF(0x00FC_FAF8));
+        let _ = SetTextColor(mem_dc, theme::color(theme::INK));
         DrawTextW(
             mem_dc,
             &mut draw_wide,
@@ -2029,7 +1993,7 @@ pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
     let mut bgra = unsafe { std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec() };
 
     // GDI text rendering zeros the alpha byte on touched pixels; restore full opacity first,
-    // then paint the top #59D2B7 accent bar, #334155 rounded border, and smooth outer corners.
+    // then paint the top accent bar, rounded border, and smooth outer corners.
     let w_f = card_w as f32;
     let h_f = card_h as f32;
     for y in 0..card_h as usize {
@@ -2048,16 +2012,10 @@ pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
 
             let outer_cov = (0.5 - d).clamp(0.0, 1.0);
             if y < ACCENT_BAR_H as usize {
-                // Top accent bar (#59D2B7 -> BGRA: 0xB7, 0xD2, 0x59)
-                bgra[idx] = 0xB7;
-                bgra[idx + 1] = 0xD2;
-                bgra[idx + 2] = 0x59;
+                bgra[idx..idx + 4].copy_from_slice(&jade);
                 bgra[idx + 3] = (outer_cov * 255.0).round() as u8;
             } else if d >= -1.0 {
-                // Crisp 1px rounded slate border (#334155 -> BGRA: 0x55, 0x41, 0x33)
-                bgra[idx] = 0x55;
-                bgra[idx + 1] = 0x41;
-                bgra[idx + 2] = 0x33;
+                bgra[idx..idx + 4].copy_from_slice(&rim);
                 bgra[idx + 3] = (outer_cov * 255.0).round() as u8;
             } else if outer_cov < 1.0 {
                 bgra[idx + 3] = (outer_cov * 255.0).round() as u8;
@@ -2244,27 +2202,25 @@ mod tests {
         assert!(img.height >= 56 && img.height <= 900);
         assert_eq!(img.bgra.len(), (img.width as usize) * (img.height as usize) * 4);
 
-        // Top accent bar near center should be #59D2B7.
         let accent = img
             .sample_pixel((img.width / 2) as i32, 1)
             .expect("accent pixel");
-        assert_eq!(accent, ColorRgba::new(0x59, 0xD2, 0xB7, 0xFF));
+        assert_eq!(accent, theme::rgba(theme::PRIMARY, 255));
 
-        // Text body region must contain bright rendered glyph pixels (#F8FAFC blended over #1E2430)
-        // with full opacity (not alpha-zeroed by GDI).
-        let mut bright_text_pixels = 0usize;
+        let paper = theme::rgba(theme::SURFACE, 255);
+        let mut glyph_pixels = 0usize;
         for y in 16..(img.height - 12) {
             for x in 12..(img.width - 12) {
                 let px = img.sample_pixel(x as i32, y as i32).unwrap();
                 assert_eq!(px.a, 255, "interior pixel ({x},{y}) must remain opaque");
-                if px.r > 120 && px.g > 120 && px.b > 120 {
-                    bright_text_pixels += 1;
+                if px.g.abs_diff(paper.g) > 80 {
+                    glyph_pixels += 1;
                 }
             }
         }
         assert!(
-            bright_text_pixels > 20,
-            "expected visible rendered text glyphs, found only {bright_text_pixels} bright pixels"
+            glyph_pixels > 20,
+            "expected visible rendered text glyphs, found only {glyph_pixels} contrasting pixels"
         );
     }
 

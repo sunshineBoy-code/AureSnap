@@ -26,6 +26,8 @@ use crate::types::{CapturedImage, ColorRgba, PointF, PointI, RectI};
 /// Visual size (width & height in pixels) of each selection resize handle.
 pub const HANDLE_SIZE: i32 = 7;
 
+use crate::ui::theme;
+
 // Fixed across themes because these strokes sit on the captured desktop.
 const JADE: ColorRgba = ColorRgba::rgb(0x12, 0xc5, 0xaa);
 
@@ -696,10 +698,10 @@ unsafe fn draw_dimension_pill(renderer: &D2DRenderer, sel: RectI, screen_bounds:
         radiusX: 4.0,
         radiusY: 4.0,
     };
-    renderer.set_brush_rgba(0.09, 0.09, 0.11, 0.86);
+    renderer.set_brush_color(theme::rgba(theme::PRIMARY, 248));
     renderer.rt.FillRoundedRectangle(&bg, &renderer.brush);
 
-    renderer.set_brush_color(ColorRgba::WHITE);
+    renderer.set_brush_color(theme::rgba(theme::ON_PRIMARY, 255));
     let wide = to_wide(&label);
     renderer.rt.DrawText(
         &wide,
@@ -1052,16 +1054,7 @@ unsafe fn draw_toolbar(
     state: &OverlayRenderState<'_>,
     screen_bounds: RectI,
 ) {
-    use crate::ui::theme;
-    let tint = |value, alpha| {
-        let v = theme::rgb(value);
-        renderer.set_brush_color(ColorRgba::new(
-            (v >> 16) as u8,
-            (v >> 8) as u8,
-            v as u8,
-            alpha,
-        ));
-    };
+    let tint = |value, alpha| renderer.set_brush_color(theme::rgba(value, alpha));
     let bar_rr = D2D1_ROUNDED_RECT {
         rect: rect_i_to_d2d(toolbar.bounds),
         radiusX: 7.0,
@@ -1069,7 +1062,7 @@ unsafe fn draw_toolbar(
     };
     tint(theme::SURFACE, 248);
     renderer.rt.FillRoundedRectangle(&bar_rr, &renderer.brush);
-    tint(theme::LINE, 255);
+    tint(theme::RIM, 255);
     renderer
         .rt
         .DrawRoundedRectangle(&bar_rr, &renderer.brush, 1.0, None);
@@ -1201,15 +1194,15 @@ unsafe fn draw_toolbar_tooltip(
         radiusX: 4.5,
         radiusY: 4.5,
     };
-    renderer.set_brush_rgba(0.08, 0.08, 0.10, 0.94);
+    renderer.set_brush_color(theme::rgba(theme::SURFACE, 250));
     renderer.rt.FillRoundedRectangle(&rr, &renderer.brush);
-    renderer.set_brush_rgba(1.0, 1.0, 1.0, 0.18);
+    renderer.set_brush_color(theme::rgba(theme::RIM, 255));
     renderer
         .rt
         .DrawRoundedRectangle(&rr, &renderer.brush, 1.0, None);
 
     let wide = to_wide(&label);
-    renderer.set_brush_rgba(0.97, 0.98, 1.0, 1.0);
+    renderer.set_brush_color(theme::rgba(theme::INK, 255));
     renderer.rt.DrawText(
         &wide,
         &renderer.ui_tooltip_format,
@@ -1845,9 +1838,9 @@ unsafe fn draw_magnifier(
         radiusX: 6.0,
         radiusY: 6.0,
     };
-    renderer.set_brush_rgba(0.09, 0.09, 0.11, 0.94);
+    renderer.set_brush_color(theme::rgba(theme::SURFACE, 250));
     renderer.rt.FillRoundedRectangle(&bg_rr, &renderer.brush);
-    renderer.set_brush_rgba(1.0, 1.0, 1.0, 0.22);
+    renderer.set_brush_color(theme::rgba(theme::RIM, 255));
     renderer
         .rt
         .DrawRoundedRectangle(&bg_rr, &renderer.brush, 1.0, None);
@@ -1975,7 +1968,7 @@ unsafe fn draw_magnifier(
     let vy = state.screen.origin_y.saturating_add(state.cursor.y);
     let coord_str = format!("({vx}, {vy})");
     let coord_wide = to_wide(&coord_str);
-    renderer.set_brush_color(ColorRgba::WHITE);
+    renderer.set_brush_color(theme::rgba(theme::INK, 255));
     renderer.rt.DrawText(
         &coord_wide,
         &renderer.ui_text_format,
@@ -1994,7 +1987,7 @@ unsafe fn draw_magnifier(
         format!("▶ RGB {rgb}  {hex}")
     };
     let color_wide = to_wide(&color_str);
-    renderer.set_brush_color(ColorRgba::rgb(0x8E, 0xD1, 0xFF));
+    renderer.set_brush_color(theme::rgba(theme::LINK, 255));
     renderer.rt.DrawText(
         &color_wide,
         &renderer.ui_text_format,
@@ -2007,7 +2000,7 @@ unsafe fn draw_magnifier(
     // Shortcut hint
     let hint_text = magnifier_hint_text(state.config);
     let hint_wide = to_wide(&hint_text);
-    renderer.set_brush_rgba(0.72, 0.74, 0.78, 0.95);
+    renderer.set_brush_color(theme::rgba(theme::MUTED, 255));
     renderer.rt.DrawText(
         &hint_wide,
         &renderer.ui_small_format,
@@ -2029,15 +2022,15 @@ unsafe fn draw_top_banner(renderer: &D2DRenderer, text: &str, screen_bounds: Rec
         radiusY: 8.0,
     };
 
-    renderer.set_brush_rgba(0.08, 0.10, 0.14, 0.92);
+    renderer.set_brush_color(theme::rgba(theme::SURFACE, 250));
     renderer.rt.FillRoundedRectangle(&rr, &renderer.brush);
-    renderer.set_brush_rgba(0.92, 0.76, 0.47, 0.85);
+    renderer.set_brush_color(theme::rgba(theme::RIM, 255));
     renderer
         .rt
         .DrawRoundedRectangle(&rr, &renderer.brush, 1.2, None);
 
     let wide = to_wide(text);
-    renderer.set_brush_color(ColorRgba::WHITE);
+    renderer.set_brush_color(theme::rgba(theme::INK, 255));
     renderer.rt.DrawText(
         &wide,
         &renderer.ui_text_bold_center,

@@ -81,7 +81,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 }
 
 const COLOR_KEY_MAGENTA: COLORREF = rgb(255, 0, 255);
-const COLOR_BORDER_ACTIVE: COLORREF = rgb(34, 211, 238); // #22D3EE cyan
+const COLOR_BORDER_ACTIVE: COLORREF = rgb(18, 197, 170); // Jade selection outline
 const COLOR_BORDER_PAUSED: COLORREF = rgb(245, 158, 11); // #F59E0B amber
 const COLOR_BORDER_DONE: COLORREF = rgb(16, 185, 129); // #10B981 emerald
 
@@ -1358,6 +1358,10 @@ unsafe extern "system" fn bar_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        theme::CHANGED => {
+            theme::apply(hwnd);
+            LRESULT(0)
+        }
         pointer::COPY => {
             let manual = cell.try_borrow_mut().is_ok_and(|mut st| {
                 st.manual_ticks = 0;
@@ -1520,7 +1524,7 @@ unsafe fn paint_control_bar(hwnd: HWND, hdc: HDC, cell: &RefCell<ScrollControlle
     let bg_brush = BrushGuard(CreateSolidBrush(theme::color(theme::BG)));
     let _ = FillRect(hdc, &rc, bg_brush.0);
 
-    let border_pen = PenGuard(CreatePen(PS_SOLID, 1, theme::color(theme::LINE)));
+    let border_pen = PenGuard(CreatePen(PS_SOLID, 1, theme::color(theme::RIM)));
     let _pen_guard = SelectObjectGuard {
         dc: hdc,
         prev: SelectObject(hdc, HGDIOBJ(border_pen.0 .0)),
@@ -1619,9 +1623,9 @@ unsafe fn draw_bar_button(dis: &DRAWITEMSTRUCT, cell: &RefCell<ScrollController>
             if pressed {
                 theme::color(theme::PRESSED)
             } else {
-                theme::color(theme::ACCENT)
+                theme::color(theme::PRIMARY)
             },
-            theme::color(theme::ACCENT),
+            theme::color(theme::PRIMARY),
         ),
         IDC_BTN_CANCEL => (
             if pressed {
@@ -1679,7 +1683,9 @@ unsafe fn draw_bar_button(dis: &DRAWITEMSTRUCT, cell: &RefCell<ScrollController>
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = SetTextColor(
         hdc,
-        if matches!(id, IDC_BTN_COPY | IDC_BTN_CANCEL) {
+        if id == IDC_BTN_COPY && !pressed {
+            theme::color(theme::ON_PRIMARY)
+        } else if matches!(id, IDC_BTN_COPY | IDC_BTN_CANCEL) {
             rgb(255, 255, 255)
         } else {
             theme::color(theme::INK)
