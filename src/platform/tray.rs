@@ -5,7 +5,7 @@ use std::fs;
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, Owned, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, HINSTANCE, HWND, LPARAM, POINT, SYSTEMTIME, WPARAM,
 };
@@ -26,11 +26,10 @@ use windows::Win32::UI::Shell::{
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, DestroyIcon, GetCursorPos,
     GetSystemMetrics, LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow,
-    TrackPopupMenu, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
-    MF_GRAYED, MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_NULL,
+    TrackPopupMenu, HICON, HMENU, IMAGE_ICON, LR_DEFAULTCOLOR, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 use crate::config::{parse_hotkey, AppConfig};
@@ -54,7 +53,6 @@ pub const IDM_DISABLE_CLICKTHROUGH: u32 = 1003;
 pub const IDM_CLOSE_ALL_PINS: u32 = 1004;
 pub const IDM_OPEN_CONFIG: u32 = 1005;
 pub const IDM_EXIT: u32 = 1006;
-pub const IDM_AUTOSTART: u32 = 1007;
 pub const IDM_RELOAD_CONFIG: u32 = 1008;
 pub const IDM_SCROLL_CAPTURE: u32 = 1009;
 pub const IDM_CHECK_UPDATE: u32 = 1010;
@@ -101,7 +99,7 @@ impl TrayIcon {
         nid.uCallbackMessage = WM_TRAY_ICON;
         nid.hIcon = icon;
 
-        copy_str_to_utf16_buf("AureSnap · 贴图、OCR 与翻译", &mut nid.szTip);
+        copy_str_to_utf16_buf("AureSnap · 左键打开设置中心，右键显示菜单", &mut nid.szTip);
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if !ok.as_bool() {
@@ -180,120 +178,77 @@ fn load_embedded_tray_icon() -> Result<HICON, String> {
     }
 }
 
-/// Displays the Chinese tray context menu at the current cursor position with an explicit
-/// autostart check state and dynamic hotkey labels from `config`.
-pub fn show_tray_context_menu_with_config(
-    hwnd: HWND,
-    autostart_checked: bool,
+fn create_tray_menu(
     config: &AppConfig,
     can_repeat: bool,
-) {
-    let capture_label = if matches!(config.capture_delay_secs, 3 | 5 | 10) {
-        to_wide_null(&format!(
-            "延迟 {} 秒截图（{}，再按取消）", config.capture_delay_secs, config.capture_hotkey
-        ))
+    has_pins: bool,
+) -> windows::core::Result<Owned<HMENU>> {
+    let capture = if matches!(config.capture_delay_secs, 3 | 5 | 10) {
+        format!(
+            "延迟 {} 秒截图（{}，再按取消）",
+            config.capture_delay_secs, config.capture_hotkey
+        )
     } else {
-        to_wide_null(&format!("截图 ({})", config.capture_hotkey))
+        format!("截图 ({})", config.capture_hotkey)
     };
-    let scroll_label = to_wide_null(&format!("滚动长截图 ({})", config.scroll_hotkey));
-    let pin_label = to_wide_null(&format!("剪贴板贴图 ({})", config.pin_hotkey));
-    let check_update_label = to_wide_null(&check_update_menu_label());
-
     unsafe {
-        let Ok(hmenu) = CreatePopupMenu() else {
-            return;
+        let menu = Owned::new(CreatePopupMenu()?);
+        let more = Owned::new(CreatePopupMenu()?);
+        let item = |parent: HMENU, id: u32, label: &str| {
+            AppendMenuW(parent, MF_STRING, id as usize, &HSTRING::from(label))
         };
+        item(*menu, IDM_CAPTURE, &capture)?;
+        item(
+            *menu,
+            IDM_SCROLL_CAPTURE,
+            &format!("滚动长截图 ({})", config.scroll_hotkey),
+        )?;
+        item(
+            *menu,
+            IDM_PIN_CLIPBOARD,
+            &format!("剪贴板贴图 ({})", config.pin_hotkey),
+        )?;
+        item(*menu, IDM_HISTORY, "截图历史…")?;
+        AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        item(*menu, IDM_SETTINGS, "设置中心…")?;
 
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_CAPTURE as usize,
-            PCWSTR(capture_label.as_ptr()),
-        );
-        let repeat_flags = MF_STRING | if can_repeat { windows::Win32::UI::WindowsAndMessaging::MF_ENABLED } else { MF_GRAYED };
-        let _ = AppendMenuW(
-            hmenu,
-            repeat_flags,
-            IDM_REPEAT as usize,
-            w!("重复上次截图区域"),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_SCROLL_CAPTURE as usize,
-            PCWSTR(scroll_label.as_ptr()),
-        );
-        let _ = AppendMenuW(hmenu, MF_STRING, IDM_HISTORY as usize, w!("截图历史…"));
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_PIN_CLIPBOARD as usize,
-            PCWSTR(pin_label.as_ptr()),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_DISABLE_CLICKTHROUGH as usize,
-            w!("恢复所有贴图鼠标穿透"),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_CLOSE_ALL_PINS as usize,
-            w!("关闭全部贴图"),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let autostart_flags = MF_STRING
-            | if autostart_checked {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-        let _ = AppendMenuW(
-            hmenu,
-            autostart_flags,
-            IDM_AUTOSTART as usize,
-            w!("开机自动启动"),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_SETTINGS as usize,
-            w!("设置中心..."),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_HOTKEY_SETTINGS as usize,
-            w!("快捷键设置..."),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_OPEN_CONFIG as usize,
-            w!("打开配置文件"),
-        );
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_RELOAD_CONFIG as usize,
-            w!("重新加载配置"),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            IDM_CHECK_UPDATE as usize,
-            PCWSTR(check_update_label.as_ptr()),
-        );
-        let _ = AppendMenuW(hmenu, MF_STRING, IDM_EXIT as usize, w!("退出"));
+        if can_repeat {
+            item(*more, IDM_REPEAT, "重复上次截图区域")?;
+        }
+        if has_pins {
+            item(*more, IDM_DISABLE_CLICKTHROUGH, "取消全部贴图的鼠标穿透")?;
+            item(*more, IDM_CLOSE_ALL_PINS, "关闭全部贴图")?;
+        }
+        if can_repeat || has_pins {
+            AppendMenuW(*more, MF_SEPARATOR, 0, PCWSTR::null())?;
+        }
+        item(*more, IDM_OPEN_CONFIG, "打开配置文件")?;
+        item(*more, IDM_RELOAD_CONFIG, "重新加载配置")?;
+        item(*more, IDM_CHECK_UPDATE, &check_update_menu_label())?;
+        AppendMenuW(*menu, MF_POPUP, more.0 as usize, w!("更多"))?;
+        // Windows destroys attached submenus with their parent.
+        std::mem::forget(more);
+        AppendMenuW(*menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        item(*menu, IDM_EXIT, "退出")?;
+        Ok(menu)
+    }
+}
 
+pub fn show_tray_context_menu_with_config(
+    hwnd: HWND,
+    config: &AppConfig,
+    can_repeat: bool,
+    has_pins: bool,
+) {
+    let Ok(menu) = create_tray_menu(config, can_repeat, has_pins) else {
+        return;
+    };
+    unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
         let _ = TrackPopupMenu(
-            hmenu,
+            *menu,
             TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
             pt.x,
             pt.y,
@@ -302,18 +257,7 @@ pub fn show_tray_context_menu_with_config(
             None,
         );
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
     }
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// Displays the Chinese tray context menu at the current cursor position with an explicit
-/// autostart check state, using default hotkey labels.
-pub fn show_tray_context_menu_with_state(hwnd: HWND, autostart_checked: bool) {
-    show_tray_context_menu_with_config(hwnd, autostart_checked, &AppConfig::default(), false);
 }
 
 /// Formats the tray menu label for checking application updates using the package version.
@@ -321,10 +265,9 @@ fn check_update_menu_label() -> String {
     format!("检查更新 (v{})", env!("CARGO_PKG_VERSION"))
 }
 
-/// Displays the Chinese tray context menu at the current cursor position, querying the
-/// current Windows autostart registry state automatically.
+/// Displays the tray menu with default shortcuts and no prior selection or pins.
 pub fn show_tray_context_menu(hwnd: HWND) {
-    show_tray_context_menu_with_config(hwnd, is_autostart_enabled(), &AppConfig::default(), false);
+    show_tray_context_menu_with_config(hwnd, &AppConfig::default(), false, false);
 }
 
 /// Returns `true` if `HGPrism` is registered under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
@@ -844,6 +787,55 @@ mod tests {
             rsrc.windows(ver_utf16.len()).any(|w| w == ver_utf16),
             "Package version not found in .rsrc"
         );
+    }
+
+    #[test]
+    fn tray_menu_keeps_common_actions_and_only_shows_available_tools() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu, MF_BYCOMMAND,
+        };
+        let config = AppConfig {
+            capture_hotkey: "Ctrl+F1".into(),
+            capture_delay_secs: 5,
+            ..Default::default()
+        };
+        let commands = |menu: HMENU| unsafe {
+            (0..GetMenuItemCount(menu))
+                .map(|i| GetMenuItemID(menu, i))
+                .filter(|&id| id != 0 && id != u32::MAX)
+                .collect::<Vec<_>>()
+        };
+        for (repeat, pins) in [(false, false), (false, true), (true, false), (true, true)] {
+            let menu = create_tray_menu(&config, repeat, pins).unwrap();
+            assert_eq!(
+                commands(*menu),
+                [
+                    IDM_CAPTURE,
+                    IDM_SCROLL_CAPTURE,
+                    IDM_PIN_CLIPBOARD,
+                    IDM_HISTORY,
+                    IDM_SETTINGS,
+                    IDM_EXIT
+                ]
+            );
+            let more = unsafe {
+                (0..GetMenuItemCount(*menu))
+                    .map(|i| GetSubMenu(*menu, i))
+                    .find(|m| !m.is_invalid())
+                    .unwrap()
+            };
+            let tools = commands(more);
+            assert_eq!(tools.contains(&IDM_REPEAT), repeat);
+            assert_eq!(tools.contains(&IDM_DISABLE_CLICKTHROUGH), pins);
+            assert_eq!(tools.contains(&IDM_CLOSE_ALL_PINS), pins);
+            for id in [IDM_OPEN_CONFIG, IDM_RELOAD_CONFIG, IDM_CHECK_UPDATE] {
+                assert!(tools.contains(&id));
+            }
+            let mut label = [0; 64];
+            let len = unsafe { GetMenuStringW(*menu, IDM_CAPTURE, Some(&mut label), MF_BYCOMMAND) };
+            let capture = String::from_utf16_lossy(&label[..len as usize]);
+            assert!(capture.contains("5 秒") && capture.contains("Ctrl+F1"));
+        }
     }
 
     #[test]
