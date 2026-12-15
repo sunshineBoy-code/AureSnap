@@ -559,7 +559,7 @@ fn http_get_https_bytes(
     let initial = parse_https_url(url)?;
     let initial_host = initial.host.clone();
 
-    let ua_wide = to_wide_null(&format!("HG-Prism/{CURRENT_VERSION}"));
+    let ua_wide = to_wide_null(&format!("AureSnap/{CURRENT_VERSION}"));
     let session_raw = unsafe {
         let h = WinHttpOpen(
             PCWSTR(ua_wide.as_ptr()),
@@ -732,7 +732,7 @@ fn normalize_version_string(raw: &str) -> Result<String, String> {
 
 /// Parses a GitHub Releases `/releases/latest` JSON payload into [`UpdateInfo`].
 ///
-/// Prefers `HGPrism.exe` (case-insensitive), falling back to `jietu.exe` and then
+/// Prefers `AureSnap.exe`, then legacy `HGPrism.exe` and `jietu.exe`, then
 /// the first `.exe` asset for backwards compatibility, and pairs it with a matching
 /// `.sha256` asset if present.
 pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
@@ -767,6 +767,7 @@ pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
         .ok_or_else(|| "GitHub Release 缺少 assets 列表".to_string())?;
 
     let mut preferred_exe: Option<(String, String, Option<String>)> = None;
+    let mut prism_exe = None;
     let mut legacy_exe: Option<(String, String, Option<String>)> = None;
     let mut fallback_exe: Option<(String, String, Option<String>)> = None;
     let mut sha_assets: Vec<(String, String)> = Vec::new();
@@ -797,8 +798,10 @@ pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
             .map(str::to_string);
 
         let lower = name.to_ascii_lowercase();
-        if lower == "hgprism.exe" {
+        if lower == "auresnap.exe" {
             preferred_exe = Some((name.to_string(), url.to_string(), digest_hex));
+        } else if lower == "hgprism.exe" {
+            prism_exe = Some((name.to_string(), url.to_string(), digest_hex));
         } else if lower == "jietu.exe" {
             legacy_exe = Some((name.to_string(), url.to_string(), digest_hex));
         } else if lower.ends_with(".exe") && fallback_exe.is_none() {
@@ -809,6 +812,7 @@ pub fn parse_github_release_json(body: &str) -> Result<UpdateInfo, String> {
     }
 
     let (exe_name, download_url, sha256_hex) = preferred_exe
+        .or(prism_exe)
         .or(legacy_exe)
         .or(fallback_exe)
         .ok_or_else(|| "GitHub Release 中未找到 Windows .exe 安装文件".to_string())?;
@@ -1240,7 +1244,23 @@ mod tests {
             "https://github.com/owner/jietu/releases/tag/v1.0.1"
         );
 
-        // Backwards compatibility: falls back to legacy jietu.exe if HGPrism.exe is absent.
+        let current = r#"{
+            "tag_name": "v1.7.0",
+            "assets": [
+                {"name":"HGPrism.exe","browser_download_url":"https://example.com/HGPrism.exe"},
+                {"name":"HGPrism.exe.sha256","browser_download_url":"https://example.com/HGPrism.exe.sha256"},
+                {"name":"AureSnap.exe","browser_download_url":"https://example.com/AureSnap.exe"},
+                {"name":"AureSnap.exe.sha256","browser_download_url":"https://example.com/AureSnap.exe.sha256"}
+            ]
+        }"#;
+        let info = parse_github_release_json(current).unwrap();
+        assert_eq!(info.download_url, "https://example.com/AureSnap.exe");
+        assert_eq!(
+            info.sha256_url.as_deref(),
+            Some("https://example.com/AureSnap.exe.sha256")
+        );
+
+        // Fall back to jietu.exe when both newer names are absent.
         let legacy_sample = r#"{
             "tag_name": "v1.0.1",
             "assets": [

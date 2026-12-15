@@ -46,7 +46,7 @@ struct Session {
 
 const SIZE: (u16, u16) = (400, 292);
 fn template() -> Vec<u32> {
-    dialog_template("HG Prism · 截图 AI", SIZE.0, SIZE.1, controls)
+    dialog_template("AureSnap · 截图 AI", SIZE.0, SIZE.1, controls)
 }
 
 fn controls(add: &mut super::theme::AddControl<'_>) {
@@ -350,7 +350,7 @@ pub(crate) fn show(owner: HWND, image: CapturedImage) {
             MessageBoxW(
                 owner,
                 w!("无法打开截图 AI 窗口"),
-                w!("HG Prism"),
+                w!("AureSnap"),
                 MB_ICONWARNING,
             );
         }

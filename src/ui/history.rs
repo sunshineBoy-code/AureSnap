@@ -112,7 +112,7 @@ impl Writer {
         }
         self.pending.fetch_add(size, Ordering::Relaxed);
         self.tx
-            .try_send((tray::default_save_stem(), img))
+            .try_send((format!("HGPrism_{}", tray::capture_timestamp()), img))
             .map_err(|_| {
                 self.pending.fetch_sub(size, Ordering::Relaxed);
                 "后台保存队列不可用，本次截图未加入历史".into()
@@ -462,7 +462,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
 
 const SIZE: (u16, u16) = (440, 282);
 fn template() -> Vec<u32> {
-    dialog_template("HG Prism · 截图历史", SIZE.0, SIZE.1, controls)
+    dialog_template("AureSnap · 截图历史", SIZE.0, SIZE.1, controls)
 }
 
 fn controls(add: &mut super::theme::AddControl<'_>) {

@@ -1,4 +1,4 @@
-//! Entry point for `HG Prism` — lightweight native Windows screenshot, annotation, OCR, and pin tool.
+//! Entry point for `AureSnap` — lightweight native Windows screenshot, annotation, OCR, and pin tool.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -378,7 +378,7 @@ fn trigger_check_for_updates(hwnd: HWND, cell: &RefCell<ControllerState>) {
         };
         if state.update_in_progress {
             drop(state);
-            tray::show_balloon_tip(hwnd, "HG Prism", "正在检查或下载更新，请稍候...");
+            tray::show_balloon_tip(hwnd, "AureSnap", "正在检查或下载更新，请稍候...");
             return;
         }
         state.update_in_progress = true;
@@ -429,7 +429,7 @@ fn start_update_download_and_apply(hwnd: HWND, info: UpdateInfo) {
 
     tray::show_balloon_tip(
         hwnd,
-        "HG Prism",
+        "AureSnap",
         &format!("正在下载更新 v{}...", info.version),
     );
 
@@ -482,7 +482,7 @@ fn handle_update_check_done(hwnd: HWND) {
                 if !busy {
                     tray::show_balloon_tip(
                         hwnd,
-                        "HG Prism 发现新版本",
+                        "AureSnap 发现新版本",
                         &format!(
                             "检测到新版本 v{}（当前 v{}），右键托盘点击「检查更新」即可一键升级。",
                             info.version,
@@ -499,7 +499,7 @@ fn handle_update_check_done(hwnd: HWND) {
             Ok(UpdateCheckOutcome::NotConfigured) => {
                 let resp = show_message_box(
                     hwnd,
-                    "HG Prism — 检查更新",
+                    "AureSnap — 检查更新",
                     "尚未配置自动更新源。\n\n请在配置文件中设置 update_repo（例如 \"owner/jietu\"）或 update_manifest_url。\n\n是否立即打开配置文件？",
                     MB_YESNO | MB_ICONINFORMATION,
                 );
@@ -513,8 +513,8 @@ fn handle_update_check_done(hwnd: HWND) {
             Ok(UpdateCheckOutcome::UpToDate { current }) => {
                 let _ = show_message_box(
                     hwnd,
-                    "HG Prism — 检查更新",
-                    &format!("HG Prism 当前已是最新版本 (v{current})。"),
+                    "AureSnap — 检查更新",
+                    &format!("AureSnap 当前已是最新版本 (v{current})。"),
                     MB_OK | MB_ICONINFORMATION,
                 );
                 set_update_in_progress(hwnd, false);
@@ -523,7 +523,7 @@ fn handle_update_check_done(hwnd: HWND) {
                 let prompt = format_update_available_prompt(&info, updater::CURRENT_VERSION);
                 let resp = show_message_box(
                     hwnd,
-                    "HG Prism — 发现新版本",
+                    "AureSnap — 发现新版本",
                     &prompt,
                     MB_YESNO | MB_ICONINFORMATION,
                 );
@@ -537,7 +537,7 @@ fn handle_update_check_done(hwnd: HWND) {
             Err(err) => {
                 let _ = show_message_box(
                     hwnd,
-                    "HG Prism — 检查更新",
+                    "AureSnap — 检查更新",
                     &format!("检查更新失败：{err}"),
                     MB_OK | MB_ICONWARNING,
                 );
@@ -564,7 +564,7 @@ fn handle_update_apply_done(hwnd: HWND) {
             set_update_in_progress(hwnd, false);
             let _ = show_message_box(
                 hwnd,
-                "HG Prism — 自动更新",
+                "AureSnap — 自动更新",
                 &format!("自动更新失败：{err}"),
                 MB_OK | MB_ICONERROR,
             );
@@ -604,7 +604,7 @@ fn dispatch_scroll_action(
             create_pin(hwnd, cell, image, screen_x, screen_y);
         }
         Err(err) => {
-            tray::show_balloon_tip(hwnd, "HG Prism 滚动截图", &format!("滚动截图失败：{err}"));
+            tray::show_balloon_tip(hwnd, "AureSnap · 滚动截图", &format!("滚动截图失败：{err}"));
         }
     }
 }
@@ -663,7 +663,7 @@ fn request_capture(hwnd: HWND, cell: &RefCell<ControllerState>, repeat: bool) {
         if repeat {
             state.pending_repeat = true;
             drop(state);
-            tray::show_balloon_tip(hwnd, "HG Prism", "倒计时结束后将重复上次截图区域");
+            tray::show_balloon_tip(hwnd, "AureSnap", "倒计时结束后将重复上次截图区域");
             return;
         }
         unsafe {
@@ -672,7 +672,7 @@ fn request_capture(hwnd: HWND, cell: &RefCell<ControllerState>, repeat: bool) {
         state.waiting_capture = false;
         state.pending_repeat = false;
         drop(state);
-        tray::show_balloon_tip(hwnd, "HG Prism", "已取消延迟截图");
+        tray::show_balloon_tip(hwnd, "AureSnap", "已取消延迟截图");
         return;
     }
     let delay = state.config.capture_delay_secs;
@@ -854,7 +854,7 @@ fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig) {
     if let Err(err_msg) = tray::register_app_hotkeys(hwnd, cfg) {
         tray::show_balloon_tip(
             hwnd,
-            "HG Prism 热键冲突",
+            "AureSnap · 热键冲突",
             &format!(
                 "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开快捷键设置或配置文件修改。"
             ),
@@ -884,10 +884,10 @@ fn toggle_autostart(hwnd: HWND) {
             } else {
                 "已关闭开机自动启动"
             };
-            tray::show_balloon_tip(hwnd, "HG Prism", msg);
+            tray::show_balloon_tip(hwnd, "AureSnap", msg);
         }
         Err(err) => {
-            tray::show_balloon_tip(hwnd, "HG Prism", &format!("设置开机自动启动失败：{err}"));
+            tray::show_balloon_tip(hwnd, "AureSnap", &format!("设置开机自动启动失败：{err}"));
         }
     }
 }
@@ -965,7 +965,7 @@ fn reload_config_and_hotkeys(hwnd: HWND, cell: &RefCell<ControllerState>, succes
         tray::show_balloon_tip(hwnd, "清除贴图记录失败", &err);
         return;
     }
-    tray::show_balloon_tip(hwnd, "HG Prism", success_msg);
+    tray::show_balloon_tip(hwnd, "AureSnap", success_msg);
 }
 
 fn open_config_file(hwnd: HWND, cell: &RefCell<ControllerState>) {
@@ -1243,7 +1243,7 @@ unsafe fn create_controller_window(state: &RefCell<ControllerState>) -> Option<H
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CONTROLLER_WINDOW_CLASS,
-            w!("HG Prism"),
+            w!("AureSnap"),
             WS_POPUP,
             0,
             0,
@@ -1690,11 +1690,11 @@ Write-Host "should be ignored"
 
 ## 下载与完整性校验
 
-- **Windows 64 位单文件免安装版**：`HGPrism.exe`
+- **Windows 64 位单文件免安装版**：`AureSnap.exe`
 - **SHA-256 校验值**：`474466d01ccb586feade450b022e68e9175b99d36c53b41979d8354f7257dfb9`
 
 ```powershell
-(Get-FileHash .\HGPrism.exe -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\AureSnap.exe -Algorithm SHA256).Hash.ToLower()
 ```
 "#;
         let formatted = format_release_notes_for_dialog(raw, 400);
@@ -1727,7 +1727,7 @@ Write-Host "should be ignored"
             version: "1.1.0".to_string(),
             notes: "### 更新内容\n\n- **修复**若干 `HDR` 问题\n\n---\n\n## 下载与完整性校验\n`hash`"
                 .to_string(),
-            download_url: "https://example.com/HGPrism.exe".to_string(),
+            download_url: "https://example.com/AureSnap.exe".to_string(),
             sha256_url: None,
             sha256_hex: None,
             html_url: "https://example.com/releases/v1.1.0".to_string(),

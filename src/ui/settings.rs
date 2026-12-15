@@ -73,7 +73,7 @@ const PAGES: [&str; 8] = [
     "桌面贴图",
     "文字识别",
     "翻译服务",
-    "关于 HG Prism",
+    "关于 AureSnap",
 ];
 const EDIT_PAGES: [&[i32]; 8] = [
     &[STARTUP, UPDATES, HISTORY, RESTORE, THEME],
@@ -188,7 +188,7 @@ pub(super) fn dialog_template(
 
 const SIZE: (u16, u16) = (534, 354);
 fn template() -> Vec<u32> {
-    dialog_template("HG Prism · 设置中心", SIZE.0, SIZE.1, controls)
+    dialog_template("AureSnap · 设置中心", SIZE.0, SIZE.1, controls)
 }
 
 fn controls(add: &mut super::theme::AddControl<'_>) {
@@ -605,7 +605,7 @@ fn warning(hwnd: HWND, message: &str) {
         MessageBoxW(
             hwnd,
             &HSTRING::from(message),
-            w!("HG Prism 设置"),
+            w!("AureSnap · 设置"),
             MB_ICONWARNING | MB_OK,
         );
     }
@@ -729,7 +729,7 @@ unsafe fn cancel(hwnd: HWND) {
         || MessageBoxW(
             hwnd,
             w!("设置尚未保存，确定放弃修改吗？"),
-            w!("HG Prism 设置"),
+            w!("AureSnap · 设置"),
             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
         ) == IDYES
     {

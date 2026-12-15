@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="assets/hg_prism_256.png" width="128" alt="HG Prism">
+<img src="assets/hg_prism_256.png" width="128" alt="AureSnap">
 
-# HG Prism（棱镜）
+# AureSnap
 
 **基于 Rust 与 Direct2D 打造的 Windows 原生极速截图、贴图、离线 OCR、滚动长截图与双语翻译工具**
 
-[![Version](https://img.shields.io/github/v/release/sunshineBoy-code/hg-prism?label=Version&color=0ea5e9&style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
+[![Version](https://img.shields.io/github/v/release/sunshineBoy-code/hg-prism?label=Version&color=086960&style=flat-square)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square&logo=windows)](https://github.com/sunshineBoy-code/hg-prism/releases/latest)
 [![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-dea584?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
@@ -18,13 +18,13 @@
 
 ## 立即下载（Download）
 
-单文件绿色免安装（约 1.5 MB），无需任何第三方运行时依赖，双击即用：
+单文件绿色免安装（约 2.1 MB），无需任何第三方运行时依赖，双击即用：
 
-- **直接下载 Windows 64位单文件版**：[HGPrism.exe (Latest)](https://github.com/sunshineBoy-code/hg-prism/releases/latest/download/HGPrism.exe)
-- **SHA-256 校验文件**：[HGPrism.exe.sha256](https://github.com/sunshineBoy-code/hg-prism/releases/latest/download/HGPrism.exe.sha256)
+- **直接下载 Windows 64位单文件版**：[AureSnap.exe (Latest)](https://github.com/sunshineBoy-code/hg-prism/releases/latest/download/AureSnap.exe)
+- **SHA-256 校验文件**：[AureSnap.exe.sha256](https://github.com/sunshineBoy-code/hg-prism/releases/latest/download/AureSnap.exe.sha256)
 - **全部历史版本**：[GitHub Releases](https://github.com/sunshineBoy-code/hg-prism/releases)
 
-> 下载后可在 PowerShell 中运行 `Get-FileHash .\HGPrism.exe -Algorithm SHA256` 与 `.sha256` 校验文件比对完整性。
+> 下载后可在 PowerShell 中运行 `Get-FileHash .\AureSnap.exe -Algorithm SHA256` 与 `.sha256` 校验文件比对完整性。
 
 ---
 
@@ -74,7 +74,7 @@
 | `Shift`（按住） | 约束矩形为正方形、椭圆为正圆、直线/箭头为 45° 步进对齐 |
 | `Ctrl + Z` / `Ctrl + Y` | 撤销 / 重做上一步矢量标注 |
 | `Ctrl + C` / `Enter` | 将当前选区（含标注）复制到剪贴板并退出截图 |
-| `Ctrl + S` | 另存为 PNG / JPEG 图片（默认命名 `HGPrism_YYYYMMDD_HHMMSS.png`） |
+| `Ctrl + S` | 另存为 PNG / JPEG 图片（默认命名 `AureSnap_YYYYMMDD_HHMMSS.png`） |
 | `Ctrl + T` | 将当前选区直接固定为桌面贴图窗口 |
 | `Esc` / 右键 | 取消当前工具或退出截图模式 |
 
@@ -220,7 +220,7 @@ cargo test
 # 运行 Clippy 静态检查（零警告要求）
 cargo clippy --all-targets -- -D warnings
 
-# 编译 Release 单文件可执行程序（输出 HGPrism.exe）
+# 编译 Release 单文件可执行程序（输出 AureSnap.exe）
 cargo build --release
 ```
 
@@ -236,4 +236,4 @@ cargo build --release
 
 ## 开源协议
 
-HG Prism 采用 [MIT 许可证](LICENSE)。
+AureSnap 采用 [MIT 许可证](LICENSE)。

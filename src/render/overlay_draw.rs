@@ -26,6 +26,9 @@ use crate::types::{CapturedImage, ColorRgba, PointF, PointI, RectI};
 /// Visual size (width & height in pixels) of each selection resize handle.
 pub const HANDLE_SIZE: i32 = 7;
 
+// Fixed across themes because these strokes sit on the captured desktop.
+const JADE: ColorRgba = ColorRgba::rgb(0x12, 0xc5, 0xaa);
+
 /// Preset stroke widths cycled by the toolbar S / M / L button.
 pub const STROKE_PRESETS: [f32; 3] = [2.0, 4.0, 7.0];
 
@@ -544,7 +547,7 @@ pub fn render_overlay(
                     );
                 }
                 if let Some(b) = state.doc.selected_bounds() {
-                    renderer.set_brush_color(ColorRgba::rgb(0, 180, 255));
+                    renderer.set_brush_color(JADE);
                     renderer
                         .rt
                         .DrawRectangle(&rect_i_to_d2d(b), &renderer.brush, 2., None);
@@ -552,8 +555,8 @@ pub fn render_overlay(
 
                 renderer.rt.PopAxisAlignedClip();
 
-                // Crisp 1px bright blue selection border aligned to pixel centers.
-                renderer.set_brush_color(ColorRgba::rgb(0x00, 0xA8, 0xFF));
+                // Crisp 1px jade selection border aligned to pixel centers.
+                renderer.set_brush_color(JADE);
                 let border_rect = rect_f(
                     sel.left as f32 + 0.5,
                     sel.top as f32 + 0.5,
@@ -564,12 +567,12 @@ pub fn render_overlay(
                     .rt
                     .DrawRectangle(&border_rect, &renderer.brush, 1.0, None);
 
-                // 8 white/blue 7x7 resize handles.
+                // 8 white/jade 7x7 resize handles.
                 for (_, hrect) in handle_rects(sel) {
                     let hr = rect_i_to_d2d(hrect);
                     renderer.set_brush_color(ColorRgba::WHITE);
                     renderer.rt.FillRectangle(&hr, &renderer.brush);
-                    renderer.set_brush_color(ColorRgba::rgb(0x00, 0x7A, 0xFF));
+                    renderer.set_brush_color(ColorRgba::rgb(0x08, 0x69, 0x60));
                     let stroke_r = rect_f(
                         hr.left + 0.5,
                         hr.top + 0.5,
@@ -591,8 +594,8 @@ pub fn render_overlay(
             if !hr.is_empty() {
                 draw_dim_mask_outside(renderer, hr, w, h);
 
-                // Crisp 2px sky-blue highlight border around hover-detected window.
-                renderer.set_brush_color(ColorRgba::rgb(0x00, 0xB4, 0xFF));
+                // Crisp 2px jade highlight border around hover-detected window.
+                renderer.set_brush_color(JADE);
                 let border_rect = rect_f(
                     hr.left as f32 + 1.0,
                     hr.top as f32 + 1.0,
@@ -860,7 +863,7 @@ unsafe fn draw_annotation(
                     let box_rect = rect_f(pos.x - 4.0, pos.y - 3.0, pos.x - 4.0 + box_w, pos.y - 3.0 + box_h);
                     renderer.set_brush_rgba(0.0, 0.0, 0.0, 0.25);
                     renderer.rt.FillRectangle(&box_rect, &renderer.brush);
-                    renderer.set_brush_rgba(0.0, 0.66, 1.0, 0.85);
+                    renderer.set_brush_rgba(0.07, 0.77, 0.67, 0.85);
                     renderer
                         .rt
                         .DrawRectangle(&box_rect, &renderer.brush, 1.0, None);
@@ -1883,7 +1886,7 @@ unsafe fn draw_magnifier(
     let mid_x = center_x + scale * 0.5;
     let mid_y = center_y + scale * 0.5;
 
-    renderer.set_brush_rgba(0.0, 0.72, 1.0, 0.75);
+    renderer.set_brush_rgba(0.07, 0.77, 0.67, 0.75);
     renderer.rt.DrawLine(
         D2D_POINT_2F { x: gx0, y: mid_y },
         D2D_POINT_2F {
@@ -1931,7 +1934,7 @@ unsafe fn draw_magnifier(
         None,
     );
 
-    renderer.set_brush_color(ColorRgba::rgb(0x00, 0xB4, 0xFF));
+    renderer.set_brush_color(JADE);
     renderer.rt.DrawRectangle(
         &rect_f(
             center_x - 0.5,
@@ -2028,7 +2031,7 @@ unsafe fn draw_top_banner(renderer: &D2DRenderer, text: &str, screen_bounds: Rec
 
     renderer.set_brush_rgba(0.08, 0.10, 0.14, 0.92);
     renderer.rt.FillRoundedRectangle(&rr, &renderer.brush);
-    renderer.set_brush_rgba(0.22, 0.74, 0.97, 0.85);
+    renderer.set_brush_rgba(0.92, 0.76, 0.47, 0.85);
     renderer
         .rt
         .DrawRoundedRectangle(&rr, &renderer.brush, 1.2, None);

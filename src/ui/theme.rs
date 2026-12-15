@@ -11,15 +11,21 @@ use windows::Win32::{
 static SYSTEM: AtomicBool = AtomicBool::new(true);
 static DARK: AtomicBool = AtomicBool::new(false);
 pub const CHANGED: u32 = WM_APP + 512;
-pub const INK: u32 = 0x17213c;
-pub const MUTED: u32 = 0x586681;
-pub const BG: u32 = 0xf4f6fb;
-pub const SURFACE: u32 = 0xfefeff;
-pub const LINE: u32 = 0xdfe5f0;
-pub const FIELD: u32 = 0xf5f7fc;
-pub const ACCENT: u32 = 0x5146da;
-pub const SELECTED: u32 = 0xeceaff;
-pub const LINK: u32 = 0x483dc8;
+pub const INK: u32 = 0x192538;
+pub const MUTED: u32 = 0x536365;
+pub const BG: u32 = 0xf5f2ea;
+pub const SURFACE: u32 = 0xfffefa;
+pub const LINE: u32 = 0xdadbd1;
+pub const FIELD: u32 = 0xf4f6f1;
+pub const ACCENT: u32 = 0x086960;
+pub const PRESSED: u32 = 0x064e49;
+pub const SIDE: u32 = 0x172337;
+pub const GOLD: u32 = 0xffdc95;
+pub const SHADOW: u32 = 0xe8e4da;
+pub const TRACK: u32 = 0x9baba9;
+pub const SELECTED_EDGE: u32 = 0x77b6aa;
+pub const SELECTED: u32 = 0xdaf2ea;
+pub const LINK: u32 = 0x075f55;
 pub const WARN: u32 = 0xbb3548;
 
 pub fn dark() -> bool {
@@ -33,22 +39,22 @@ fn resolve(value: u32, dark: bool) -> u32 {
         return value;
     }
     match value {
-        INK => 0xeff2fc,
-        MUTED => 0xb4bfd8,
-        BG => 0x101421,
-        SURFACE => 0x1c2335,
-        LINE => 0x37425c,
-        FIELD => 0x131a2a,
-        SELECTED => 0x333059,
-        LINK => 0xc0baff,
-        ACCENT => 0x6155e5,
+        INK => 0xf6f2e8,
+        MUTED => 0xb3c5c5,
+        BG => 0x101923,
+        SURFACE => 0x1b2935,
+        LINE => 0x394e54,
+        FIELD => 0x13212c,
+        SELECTED => 0x194640,
+        LINK => 0x8ae3cb,
+        ACCENT => 0x08776c,
         WARN => 0xff929d,
-        0xe8edf6 => 0x0c101b,
-        0x161d38 => 0x0b0f1d,
+        SHADOW => 0x0a1019,
+        SIDE => 0x0c1422,
         0xfff2e2 => 0x403022,
         0x995218 | 0x88450e => 0xffcf94,
-        0xb2bdd1 => 0x54627c,
-        0xb8b2fa => 0x7671be,
+        TRACK => 0x51686e,
+        SELECTED_EDGE => 0x479384,
         _ => value,
     }
 }
@@ -283,6 +289,8 @@ mod tests {
                 (LINK, SELECTED),
                 (INK, SURFACE),
                 (0xffffff, ACCENT),
+                (0xffffff, PRESSED),
+                (GOLD, SIDE),
             ] {
                 let a = luminance(resolve(fg, dark));
                 let b = luminance(resolve(bg, dark));

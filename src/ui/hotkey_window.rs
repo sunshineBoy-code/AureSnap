@@ -1,4 +1,4 @@
-//! Native Win32 Hotkey Settings Window (`HG Prism — 快捷键设置`).
+//! Native Win32 Hotkey Settings Window (`AureSnap — 快捷键设置`).
 //!
 //! Provides a single-instance, DPI-aware modeless window allowing users to record
 //! custom global and overlay/feature hotkeys, reset individual or all bindings to
@@ -711,7 +711,7 @@ fn show_warning_box(owner: HWND, message: &str) {
         let _ = MessageBoxW(
             owner,
             PCWSTR(text_w.as_ptr()),
-            w!("HG Prism — 快捷键设置"),
+            w!("AureSnap — 快捷键设置"),
             MB_OK | MB_ICONWARNING,
         );
     }
@@ -754,7 +754,7 @@ pub fn show_hotkey_settings_window(owner_hwnd: HWND, current_config: AppConfig) 
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             HOTKEY_WINDOW_CLASS,
-            w!("HG Prism — 快捷键设置"),
+            w!("AureSnap — 快捷键设置"),
             win_style,
             init_x,
             init_y,
@@ -1136,7 +1136,7 @@ unsafe extern "system" fn hotkey_wnd_proc(
                                 }
                                 crate::platform::tray::show_balloon_tip(
                                     owner,
-                                    "HG Prism",
+                                    "AureSnap",
                                     "快捷键已保存并生效",
                                 );
                                 let _ = DestroyWindow(hwnd);

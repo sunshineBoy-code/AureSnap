@@ -34,7 +34,7 @@ impl Drop for App {
 impl App {
     fn start(dir: &Path) -> Self {
         Self(
-            Command::new(dir.join("HGPrism.exe"))
+            Command::new(dir.join("AureSnap.exe"))
                 .env("APPDATA", dir)
                 .current_dir(dir)
                 .spawn()
@@ -123,15 +123,15 @@ impl App {
 }
 
 #[test]
-#[ignore = "requires a desktop and no running HG Prism instance"]
+#[ignore = "requires a desktop and no running AureSnap instance"]
 fn exe_idle_single_instance_restart_and_exit_during_capture() {
     assert!(
         unsafe { FindWindowW(CONTROLLER, None) }.is_err(),
-        "HG Prism already running"
+        "AureSnap already running"
     );
     let dir = std::env::temp_dir().join(format!("prism-exe-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_HGPrism"), dir.join("HGPrism.exe")).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_AureSnap"), dir.join("AureSnap.exe")).unwrap();
     fs::create_dir(dir.join("jietu")).unwrap();
     let config = r#"auto_check_updates = false
 restore_pins = false

@@ -90,7 +90,7 @@ fn scroll_desktop_toolbar_inside_selection() {
 fn check_scroll(region: RectI) {
     unsafe {
         let instance = HINSTANCE::from(GetModuleHandleW(None).unwrap());
-        let class = w!("HGPrismScrollTest");
+        let class = w!("AureSnapScrollTest");
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(test_window),
@@ -102,7 +102,7 @@ fn check_scroll(region: RectI) {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class,
-            w!("HG Prism Test"),
+            w!("AureSnap Test"),
             WS_POPUP,
             region.left - 8,
             region.top - 8,

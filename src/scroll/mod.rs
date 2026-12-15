@@ -1617,7 +1617,7 @@ unsafe fn draw_bar_button(dis: &DRAWITEMSTRUCT, cell: &RefCell<ScrollController>
     let (fill_color, border_color) = match id {
         IDC_BTN_COPY => (
             if pressed {
-                theme::color(0x3931a8)
+                theme::color(theme::PRESSED)
             } else {
                 theme::color(theme::ACCENT)
             },

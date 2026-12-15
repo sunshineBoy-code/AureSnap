@@ -3,8 +3,8 @@ param([string]$Tag)
 $ErrorActionPreference = 'Stop'
 $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { throw 'Cannot read Cargo metadata' }
-$version = ($metadata.packages | Where-Object name -eq 'hg-prism').version
-if (!$version) { throw 'Missing hg-prism version' }
+$version = ($metadata.packages | Where-Object name -eq 'auresnap').version
+if (!$version) { throw 'Missing auresnap version' }
 if ($Tag -and $Tag -cne "v$version") { throw "Tag $Tag does not match v$version" }
 
 $sections = (Get-Content CHANGELOG.md -Raw -Encoding UTF8) -split '(?m)^##[ \t]+'

@@ -810,7 +810,7 @@ fn show_result(
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             RESULT_WINDOW_CLASS,
-            w!("HG Prism — OCR 与翻译"),
+            w!("AureSnap — OCR 与翻译"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             init_x,
             init_y,
