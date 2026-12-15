@@ -54,10 +54,9 @@ use crate::config::AppConfig;
 use crate::overlay::OverlayAction;
 use crate::pin::PinManager;
 use crate::platform::tray::{
-    TrayIcon, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_SCROLL, IDM_AUTOSTART, IDM_CAPTURE,
-    IDM_CHECK_UPDATE, IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_HOTKEY_SETTINGS,
-    IDM_OPEN_CONFIG, IDM_PIN_CLIPBOARD, IDM_REPEAT, IDM_RELOAD_CONFIG, IDM_SCROLL_CAPTURE,
-    WM_TRAY_ICON,
+    TrayIcon, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_SCROLL, IDM_CAPTURE, IDM_CHECK_UPDATE,
+    IDM_CLOSE_ALL_PINS, IDM_DISABLE_CLICKTHROUGH, IDM_EXIT, IDM_HOTKEY_SETTINGS, IDM_OPEN_CONFIG,
+    IDM_PIN_CLIPBOARD, IDM_RELOAD_CONFIG, IDM_REPEAT, IDM_SCROLL_CAPTURE, WM_TRAY_ICON,
 };
 use crate::platform::{clipboard, tray};
 use crate::scroll::ScrollCaptureAction;
@@ -484,7 +483,7 @@ fn handle_update_check_done(hwnd: HWND) {
                         hwnd,
                         "AureSnap 发现新版本",
                         &format!(
-                            "检测到新版本 v{}（当前 v{}），右键托盘点击「检查更新」即可一键升级。",
+                            "检测到新版本 v{}（当前 v{}），右键托盘选择「更多 → 检查更新」即可升级。",
                             info.version,
                             updater::CURRENT_VERSION
                         ),
@@ -856,7 +855,7 @@ fn register_hotkeys_with_feedback(hwnd: HWND, cfg: &AppConfig) {
             hwnd,
             "AureSnap · 热键冲突",
             &format!(
-                "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请右键托盘打开快捷键设置或配置文件修改。"
+                "部分快捷键注册失败，可能已被其他程序占用：{err_msg}\n请左键单击托盘图标，在「设置中心 → 快捷键」中修改。"
             ),
         );
     }
@@ -872,23 +871,6 @@ fn clipboard_pin_image() -> Result<types::CapturedImage, String> {
             .map_err(|e| format!("无法生成文字贴图：{e}")),
         Ok(_) if image.is_ok() => Err("剪贴板中没有可用的图片或文字".into()),
         _ => Err("无法读取剪贴板，请重新复制后重试".into()),
-    }
-}
-
-fn toggle_autostart(hwnd: HWND) {
-    let enable = !tray::is_autostart_enabled();
-    match tray::set_autostart_enabled(enable) {
-        Ok(()) => {
-            let msg = if enable {
-                "已开启开机自动启动"
-            } else {
-                "已关闭开机自动启动"
-            };
-            tray::show_balloon_tip(hwnd, "AureSnap", msg);
-        }
-        Err(err) => {
-            tray::show_balloon_tip(hwnd, "AureSnap", &format!("设置开机自动启动失败：{err}"));
-        }
     }
 }
 
@@ -1090,11 +1072,16 @@ unsafe extern "system" fn controller_wnd_proc(
                     }
                 }
                 WM_LBUTTONUP => {
-                    let skip = cell.try_borrow_mut().is_ok_and(|mut state| {
-                        std::mem::take(&mut state.skip_tray_button_up)
-                    });
+                    let skip = cell
+                        .try_borrow_mut()
+                        .is_ok_and(|mut state| std::mem::take(&mut state.skip_tray_button_up));
                     if !skip {
-                        trigger_capture(hwnd, cell);
+                        let _ = PostMessageW(
+                            hwnd,
+                            WM_COMMAND,
+                            WPARAM(tray::IDM_SETTINGS as usize),
+                            LPARAM(0),
+                        );
                     }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -1102,14 +1089,13 @@ unsafe extern "system" fn controller_wnd_proc(
                         .try_borrow()
                         .ok()
                         .filter(|s| s.tray.is_some())
-                        .map(|s| s.config.clone());
-                    if let Some(cfg) = cfg_opt {
-                        let can_repeat = overlay::has_last_region();
+                        .map(|s| (s.config.clone(), s.pin_manager.count() > 0));
+                    if let Some((cfg, has_pins)) = cfg_opt {
                         tray::show_tray_context_menu_with_config(
                             hwnd,
-                            tray::is_autostart_enabled(),
                             &cfg,
-                            can_repeat,
+                            overlay::has_last_region(),
+                            has_pins,
                         );
                     }
                 }
@@ -1146,8 +1132,20 @@ unsafe extern "system" fn controller_wnd_proc(
                         state.pin_manager.close_all();
                     }
                 }
-                IDM_AUTOSTART => toggle_autostart(hwnd),
                 tray::IDM_SETTINGS => {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetLastActivePopup, SetForegroundWindow,
+                    };
+                    // A modal dialog disables its owner. Bring it back instead of
+                    // opening a second dialog or reporting a capture in progress.
+                    if !IsWindowEnabled(hwnd).as_bool() {
+                        let popup = GetLastActivePopup(hwnd);
+                        if popup != hwnd {
+                            let _ = SetForegroundWindow(popup);
+                        }
+                        return LRESULT(0);
+                    }
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         if state.in_capture || state.waiting_capture {
                             tray::show_balloon_tip(hwnd, "请先完成或取消截图", "再打开设置中心");
@@ -1543,27 +1541,39 @@ mod tests {
     }
 
     #[test]
-    fn tray_double_click_keeps_one_timer_and_next_click_can_cancel() {
+    fn tray_click_opens_settings_once_without_starting_or_cancelling_capture() {
         use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN;
         with_timer(|hwnd, cell| {
             let notify = |event: u32| unsafe {
                 controller_wnd_proc(hwnd, WM_TRAY_ICON, WPARAM(1), LPARAM(event as isize));
             };
-            notify(WM_LBUTTONDOWN);
-            notify(WM_LBUTTONUP);
-            let first = cell.borrow().capture_timer_id;
-            notify(WM_LBUTTONDBLCLK);
-            notify(WM_LBUTTONUP);
-            assert!(cell.borrow().waiting_capture);
-            assert_eq!(cell.borrow().capture_timer_id, first);
-            notify(WM_LBUTTONDOWN);
-            notify(WM_LBUTTONUP);
-            assert!(!cell.borrow().waiting_capture);
-            check_requests(&[]);
-            cell.borrow_mut().config.capture_delay_secs = 0;
+            let next_command = || unsafe {
+                let mut msg = MSG::default();
+                PeekMessageW(&mut msg, hwnd, WM_COMMAND, WM_COMMAND, PM_REMOVE)
+                    .as_bool()
+                    .then_some(msg.wParam.0)
+            };
             for event in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
                 notify(event);
             }
+            assert_eq!(next_command(), Some(tray::IDM_SETTINGS as usize));
+            assert_eq!(next_command(), None);
+            assert!(!cell.borrow().waiting_capture);
+
+            dispatch(hwnd, WM_COMMAND, IDM_CAPTURE as usize);
+            notify(WM_LBUTTONDOWN);
+            notify(WM_LBUTTONUP);
+            assert!(cell.borrow().waiting_capture);
+            assert_eq!(next_command(), Some(tray::IDM_SETTINGS as usize));
+            dispatch(hwnd, WM_HOTKEY, HOTKEY_ID_CAPTURE as usize);
+            assert!(!cell.borrow().waiting_capture);
+
+            cell.borrow_mut().config.capture_delay_secs = 0;
+            notify(WM_LBUTTONDOWN);
+            notify(WM_LBUTTONUP);
+            assert_eq!(next_command(), Some(tray::IDM_SETTINGS as usize));
+            check_requests(&[]);
+            dispatch(hwnd, WM_HOTKEY, HOTKEY_ID_CAPTURE as usize);
             check_requests(&[false]);
         });
     }
