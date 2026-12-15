@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 use super::{
     highlighter_width, AnnotationDoc, AnnotationItem, AnnotationKind, HIGHLIGHTER_ALPHA,
 };
-use crate::types::{CapturedImage, ColorRgba, PointF};
+use crate::types::{CapturedImage, ColorRgba, PointF, RectI};
 
 /// Clones `base` and rasterizes all committed annotations in `doc.items()` onto the copy,
 /// shifting annotation coordinates by `(-offset_x, -offset_y)`.
@@ -485,6 +485,133 @@ fn draw_highlighter(
     draw_brush(img, points, hl_color, width);
 }
 
+fn mosaic_tile_color(base: &CapturedImage, tile: RectI) -> [u8; 4] {
+    let tile = tile.intersect(&RectI::new(0, 0, base.width as i32, base.height as i32));
+    if tile.is_empty() || base.stride().checked_mul(base.height as usize)
+        .is_none_or(|len| base.bgra.len() < len)
+    {
+        return [0, 0, 0, 255];
+    }
+    let mut sum = [0u64; 4];
+    for y in tile.top..tile.bottom {
+        let row = y as usize * base.stride();
+        let pixels = &base.bgra[row + tile.left as usize * 4..row + tile.right as usize * 4];
+        for pixel in pixels.as_chunks::<4>().0 {
+            for (channel, value) in sum.iter_mut().zip(pixel) {
+                *channel += u64::from(*value);
+            }
+        }
+    }
+    let count = tile.width() as u64 * tile.height() as u64;
+    sum.map(|value| (value / count) as u8)
+}
+
+/// Use the selection's origin for the tile grid and clip sampling to the exported area.
+/// Each span is a single row of covered pixels within one tile, in base coordinates.
+pub(crate) fn mosaic_spans(
+    base: &CapturedImage,
+    area: RectI,
+    points: &[PointF],
+    stroke_width: f32,
+    block_size: u32,
+    mut paint: impl FnMut(RectI, [u8; 4]),
+) {
+    if area.is_empty() || points.is_empty() {
+        return;
+    }
+    let bs = block_size.max(2) as i32;
+    let radius = crate::annotation::mosaic_radius(stroke_width, block_size);
+    let mut rows = vec![Vec::<(i32, i32)>::new(); area.height() as usize];
+    let local = |p: PointF| PointF::new(p.x - area.left as f32, p.y - area.top as f32);
+    let mut segment = |a: PointF, b: PointF| {
+        let (a, b) = (local(a), local(b));
+        let Some((x0, y0, x1, y1)) = clamped_bbox(
+            a.x.min(b.x) - radius,
+            a.y.min(b.y) - radius,
+            a.x.max(b.x) + radius,
+            a.y.max(b.y) + radius,
+            area.width() as u32,
+            area.height() as u32,
+        ) else { return };
+        for y in y0..=y1 {
+            let py = y as f32 + 0.5;
+            let covered = |x: i32| {
+                dist_point_to_segment(x as f32 + 0.5, py, a.x, a.y, b.x, b.y) <= radius
+            };
+            // The closest point on the segment to this row is its crossing or an
+            // endpoint. Try both neighboring pixel centers, then bisect each edge.
+            let t = if b.y == a.y { 0. } else { ((py - a.y) / (b.y - a.y)).clamp(0., 1.) };
+            let center = (a.x + t * (b.x - a.x) - 0.5).floor() as i32;
+            let pivot = center.clamp(x0, x1);
+            let pivot = if covered(pivot) {
+                pivot
+            } else if pivot < x1 && covered(pivot + 1) {
+                pivot + 1
+            } else {
+                continue;
+            };
+            let mut left = x0;
+            let mut hi = pivot;
+            while left < hi {
+                let mid = left + (hi - left) / 2;
+                if covered(mid) { hi = mid; } else { left = mid + 1; }
+            }
+            let mut right = x1 + 1;
+            let mut lo = pivot + 1;
+            while lo < right {
+                let mid = lo + (right - lo) / 2;
+                if covered(mid) { lo = mid + 1; } else { right = mid; }
+            }
+            let row = &mut rows[y as usize];
+            if let Some((l, r)) = row.last_mut() {
+                if left <= *r && right >= *l {
+                    *l = (*l).min(left);
+                    *r = (*r).max(right);
+                    continue;
+                }
+            }
+            row.push((left, right));
+        }
+    };
+    if let [point] = points {
+        segment(*point, *point);
+    } else {
+        for pair in points.windows(2) {
+            segment(pair[0], pair[1]);
+        }
+    }
+
+    // Union overlapping strokes before splitting at tile edges. Only retain colors
+    // for the current band, even when a stroke covers the entire selection.
+    let mut colors = HashMap::new();
+    for (y, mut row) in rows.into_iter().enumerate() {
+        let y = y as i32;
+        if y % bs == 0 {
+            colors.clear();
+        }
+        if row.is_empty() {
+            continue;
+        }
+        row.sort_unstable();
+        let top = area.top + y / bs * bs;
+        let mut ranges = row.into_iter().peekable();
+        while let Some((left, mut right)) = ranges.next() {
+            while let Some((_, end)) = ranges.next_if(|&(start, _)| start <= right) {
+                right = right.max(end);
+            }
+            for tx in left / bs..=(right - 1) / bs {
+                let x = area.left + tx * bs;
+                let color = colors.entry(x).or_insert_with(|| {
+                    let tile = RectI::new(x, top, (x + bs).min(area.right), (top + bs).min(area.bottom));
+                    mosaic_tile_color(base, tile)
+                });
+                let row = area.top + y;
+                paint(RectI::new(x.max(area.left + left), row, (x + bs).min(area.left + right), row + 1), *color);
+            }
+        }
+    }
+}
+
 fn draw_mosaic(
     base: &CapturedImage,
     out: &mut CapturedImage,
@@ -492,85 +619,15 @@ fn draw_mosaic(
     stroke_width: f32,
     block_size: u32,
 ) {
-    if points.is_empty() {
-        return;
-    }
-
-    let bs = block_size.max(2) as i32;
-    let radius = (stroke_width * 3.0).max(12.0);
-    let mut tile_cache: HashMap<(i32, i32), [u8; 4]> = HashMap::new();
-
-    let tile_avg = |cache: &mut HashMap<(i32, i32), [u8; 4]>, tx: i32, ty: i32| -> [u8; 4] {
-        *cache.entry((tx, ty)).or_insert_with(|| {
-            let x_start = (tx * bs).max(0);
-            let y_start = (ty * bs).max(0);
-            let x_end = ((tx + 1) * bs).min(base.width as i32);
-            let y_end = ((ty + 1) * bs).min(base.height as i32);
-            let mut sum_b = 0u64;
-            let mut sum_g = 0u64;
-            let mut sum_r = 0u64;
-            let mut sum_a = 0u64;
-            let mut count = 0u64;
-            let stride = base.stride();
-            for y in y_start..y_end {
-                let row = (y as usize) * stride;
-                for x in x_start..x_end {
-                    let idx = row + (x as usize) * 4;
-                    sum_b += base.bgra[idx] as u64;
-                    sum_g += base.bgra[idx + 1] as u64;
-                    sum_r += base.bgra[idx + 2] as u64;
-                    sum_a += base.bgra[idx + 3] as u64;
-                    count += 1;
-                }
-            }
-            match std::num::NonZeroU64::new(count) {
-                None => [0, 0, 0, 255],
-                Some(n) => [
-                    (sum_b / n) as u8,
-                    (sum_g / n) as u8,
-                    (sum_r / n) as u8,
-                    (sum_a / n) as u8,
-                ],
-            }
-        })
-    };
-
-    let out_stride = out.stride();
-    let mut apply_segment = |a: PointF, b: PointF| {
-        let Some((x0, y0, x1, y1)) = clamped_bbox(
-            a.x.min(b.x) - radius,
-            a.y.min(b.y) - radius,
-            a.x.max(b.x) + radius,
-            a.y.max(b.y) + radius,
-            out.width,
-            out.height,
-        ) else {
-            return;
-        };
-
-        for y in y0..=y1 {
-            let py = y as f32 + 0.5;
-            let ty = y / bs;
-            let row = (y as usize) * out_stride;
-            for x in x0..=x1 {
-                let px = x as f32 + 0.5;
-                if dist_point_to_segment(px, py, a.x, a.y, b.x, b.y) <= radius {
-                    let tx = x / bs;
-                    let avg = tile_avg(&mut tile_cache, tx, ty);
-                    let idx = row + (x as usize) * 4;
-                    out.bgra[idx..idx + 4].copy_from_slice(&avg);
-                }
-            }
+    let area = RectI::new(0, 0, out.width as i32, out.height as i32);
+    let stride = out.stride();
+    mosaic_spans(base, area, points, stroke_width, block_size, |span, color| {
+        let row = span.top as usize * stride;
+        let pixels = &mut out.bgra[row + span.left as usize * 4..row + span.right as usize * 4];
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&color);
         }
-    };
-
-    if points.len() == 1 {
-        apply_segment(points[0], points[0]);
-    } else {
-        for win in points.windows(2) {
-            apply_segment(win[0], win[1]);
-        }
-    }
+    });
 }
 
 fn draw_step_number(
@@ -622,12 +679,7 @@ fn draw_step_number(
         ColorRgba::new(255, 255, 255, color.a)
     };
 
-    let scale = match label.len() {
-        0 | 1 => 1.25,
-        2 => 1.05,
-        _ => 0.85,
-    };
-    let font_px = (r * scale).max(10.0);
+    let font_px = crate::annotation::step_number_font_size(r, label.len());
 
     if !render_gdi_text_centered(img, pos, &label, font_px, text_color, true) {
         draw_fallback_text_centered(img, pos, &label, font_px, text_color);
@@ -1169,6 +1221,73 @@ mod tests {
         // Corner far outside brush radius remains untouched checkerboard.
         assert_eq!(out.sample_pixel(0, 0), base.sample_pixel(0, 0));
         assert_eq!(out.sample_pixel(1, 0), base.sample_pixel(1, 0));
+    }
+
+    #[test]
+    fn mosaic_spans_match_pixel_reference_without_overdraw() {
+        let base = make_solid_image(136, 84, ColorRgba::WHITE);
+        let area = RectI::new(5, 7, 134, 80);
+        let mut seed = 42u32;
+        let mut coord = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 22) as f32 * 0.25 - 70.
+        };
+        for n in 0..128 {
+            let mut points: Vec<_> = (0..1 + n % 7).map(|_| PointF::new(coord(), coord())).collect();
+            match n {
+                0 => points = vec![PointF::new(0.5, 32.5), PointF::new(150.5, 32.5)],
+                1 => points = vec![PointF::new(50., 95.), PointF::new(50., -5.)],
+                2 => points = vec![PointF::new(100., 42.); 4],
+                3 => points = vec![PointF::new(-12., 1.), PointF::new(145., 89.), PointF::new(-12., 1.)],
+                _ => {}
+            }
+            let block = [2, 7, 12, 24, 256][n % 5];
+            let radius = crate::annotation::mosaic_radius(4., block);
+            let mut covered = vec![false; (base.width * base.height) as usize];
+            mosaic_spans(&base, area, &points, 4., block, |span, _| {
+                assert_eq!(span.intersect(&area), span);
+                for y in span.top..span.bottom {
+                    for x in span.left..span.right {
+                        let pixel = &mut covered[(y * base.width as i32 + x) as usize];
+                        assert!(!*pixel, "duplicate coverage at {x},{y}");
+                        *pixel = true;
+                    }
+                }
+            });
+            if points.len() == 1 { points.push(points[0]); }
+            for y in area.top..area.bottom {
+                for x in area.left..area.right {
+                    let expected = points.windows(2).any(|p| {
+                        dist_point_to_segment(x as f32 + 0.5, y as f32 + 0.5,
+                            p[0].x, p[0].y, p[1].x, p[1].y) <= radius
+                    });
+                    assert_eq!(covered[(y * base.width as i32 + x) as usize], expected,
+                        "case {n} at {x},{y}: {points:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mosaic_tile_color_uses_full_and_partial_edge_tiles() {
+        let mut bgra = Vec::new();
+        for x in [0, 0, 0, 200, 100, 100, 100, 20, 250, 250, 250, 250, 10, 10, 10, 10] {
+            bgra.extend_from_slice(&[x, x, x, 255]);
+        }
+        let base = CapturedImage { origin_x: 0, origin_y: 0, width: 4, height: 4, bgra };
+        assert_eq!(mosaic_tile_color(&base, RectI::new(0, 0, 2, 2)), [50, 50, 50, 255]);
+        assert_eq!(mosaic_tile_color(&base, RectI::new(2, 0, 4, 2)), [80, 80, 80, 255]);
+        assert_eq!(mosaic_tile_color(&base, RectI::new(2, 2, 4, 4)), [130, 130, 130, 255]);
+        assert_eq!(mosaic_tile_color(&base, RectI::new(3, 3, 6, 6)), [10, 10, 10, 255]);
+        assert_eq!(mosaic_tile_color(&base, RectI::new(3, 0, 6, 3)), [156, 156, 156, 255]);
+        assert_eq!(mosaic_tile_color(&base, RectI::new(-2, 0, 0, 2)), [0, 0, 0, 255]);
+        assert_eq!(mosaic_tile_color(&base, RectI::new(4, 4, 6, 6)), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn mosaic_tile_color_handles_malformed_source_buffer() {
+        let base = CapturedImage { origin_x: 0, origin_y: 0, width: 4, height: 4, bgra: vec![1, 2, 3, 4] };
+        assert_eq!(mosaic_tile_color(&base, RectI::new(0, 0, 2, 2)), [0, 0, 0, 255]);
     }
 
     #[test]

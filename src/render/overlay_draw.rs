@@ -1,7 +1,6 @@
 //! Overlay geometry layouts (resize handles, floating toolbar, magnifier loupe)
 //! and hardware-accelerated Direct2D rendering of every overlay frame.
 
-use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 
 use windows::Foundation::Numerics::Matrix3x2;
@@ -17,8 +16,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
 
 use crate::annotation::{
-    highlighter_width, AnnotationDoc, AnnotationItem, AnnotationKind, AnnotationTool,
-    HIGHLIGHTER_ALPHA,
+    highlighter_width, mosaic_spans, step_number_font_size, AnnotationDoc, AnnotationItem,
+    AnnotationKind, AnnotationTool, HIGHLIGHTER_ALPHA,
 };
 use crate::config::AppConfig;
 use crate::render::d2d::{point_f_to_d2d, rect_f, rect_i_to_d2d, to_wide, D2DRenderer};
@@ -441,7 +440,7 @@ impl MagnifierLayout {
     /// Computes the magnifier loupe rectangle near `cursor`, auto-flipping away
     /// from screen edges so it never clips off-screen.
     pub fn compute(cursor: PointI, screen_bounds: RectI) -> Self {
-        const BOX_W: i32 = 172;
+        const BOX_W: i32 = 240;
         const PAD_TOP: i32 = 6;
         const INFO_H: i32 = 54;
         const BOX_H: i32 = PAD_TOP + MAG_GRID_SIZE + INFO_H;
@@ -532,16 +531,23 @@ pub fn render_overlay(
                     .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                 for item in state.doc.items() {
-                    draw_annotation(renderer, state.screen, item, false, false);
+                    draw_annotation(renderer, state.screen, sel, item, false, false);
                 }
                 if let Some(active) = state.doc.active() {
                     draw_annotation(
                         renderer,
                         state.screen,
+                        sel,
                         active,
                         state.editing_text,
                         state.caret_visible,
                     );
+                }
+                if let Some(b) = state.doc.selected_bounds() {
+                    renderer.set_brush_color(ColorRgba::rgb(0, 180, 255));
+                    renderer
+                        .rt
+                        .DrawRectangle(&rect_i_to_d2d(b), &renderer.brush, 2., None);
                 }
 
                 renderer.rt.PopAxisAlignedClip();
@@ -702,9 +708,25 @@ unsafe fn draw_dimension_pill(renderer: &D2DRenderer, sel: RectI, screen_bounds:
     );
 }
 
+pub(crate) unsafe fn draw_mosaic_preview(
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    screen: &CapturedImage,
+    selection: RectI,
+    points: &[PointF],
+    sw: f32,
+    block_size: u32,
+) {
+    mosaic_spans(screen, selection, points, sw, block_size, |span, c| {
+        brush.SetColor(&crate::render::d2d::color_to_d2d(ColorRgba::rgb(c[2], c[1], c[0])));
+        rt.FillRectangle(&rect_i_to_d2d(span), brush);
+    });
+}
+
 unsafe fn draw_annotation(
     renderer: &mut D2DRenderer,
     screen: &CapturedImage,
+    selection: RectI,
     item: &AnnotationItem,
     is_editing_text: bool,
     caret_visible: bool,
@@ -774,40 +796,7 @@ unsafe fn draw_annotation(
             draw_highlighter(renderer, points, item.color, sw);
         }
         AnnotationKind::Mosaic { points, block_size } => {
-            let bs = (*block_size).max(2) as i32;
-            let radius = (sw * 2.5).max(bs as f32);
-            let mut visited: HashSet<(i32, i32)> = HashSet::new();
-            let img_w = screen.width as i32;
-            let img_h = screen.height as i32;
-
-            for pt in points {
-                let min_bx = ((pt.x - radius).floor() as i32).div_euclid(bs);
-                let max_bx = ((pt.x + radius).ceil() as i32).div_euclid(bs);
-                let min_by = ((pt.y - radius).floor() as i32).div_euclid(bs);
-                let max_by = ((pt.y + radius).ceil() as i32).div_euclid(bs);
-
-                for by in min_by..=max_by {
-                    for bx in min_bx..=max_bx {
-                        let cx = bx * bs + bs / 2;
-                        let cy = by * bs + bs / 2;
-                        let dx = cx as f32 - pt.x;
-                        let dy = cy as f32 - pt.y;
-                        if dx * dx + dy * dy <= radius * radius && visited.insert((bx, by)) {
-                            let sx = cx.clamp(0, img_w.saturating_sub(1));
-                            let sy = cy.clamp(0, img_h.saturating_sub(1));
-                            if let Some(c) = screen.sample_pixel(sx, sy) {
-                                renderer.set_brush_color(ColorRgba::rgb(c.r, c.g, c.b));
-                                let x0 = (bx * bs) as f32;
-                                let y0 = (by * bs) as f32;
-                                renderer.rt.FillRectangle(
-                                    &rect_f(x0, y0, x0 + bs as f32, y0 + bs as f32),
-                                    &renderer.brush,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            draw_mosaic_preview(&renderer.rt, &renderer.brush, screen, selection, points, sw, *block_size);
         }
         AnnotationKind::StepNumber {
             pos,
@@ -815,6 +804,7 @@ unsafe fn draw_annotation(
             radius,
         } => {
             let r = radius.max(8.0);
+            let border = (r * 0.14).clamp(1.5, 3.0);
             let ellipse = D2D1_ELLIPSE {
                 point: point_f_to_d2d(*pos),
                 radiusX: r,
@@ -825,14 +815,27 @@ unsafe fn draw_annotation(
             renderer.set_brush_color(ColorRgba::WHITE);
             renderer
                 .rt
-                .DrawEllipse(&ellipse, &renderer.brush, 1.5, None);
+                .DrawEllipse(&ellipse, &renderer.brush, border, None);
 
             let label = number.to_string();
             let wide = to_wide(&label);
+            let luma = 0.299 * item.color.r as f32
+                + 0.587 * item.color.g as f32
+                + 0.114 * item.color.b as f32;
+            let text_color = if luma > 210.0 {
+                ColorRgba::new(0, 0, 0, item.color.a)
+            } else {
+                ColorRgba::new(255, 255, 255, item.color.a)
+            };
+            let font_size = step_number_font_size(r, label.len());
+            let fmt = renderer
+                .step_number_text_format(font_size)
+                .unwrap_or_else(|_| renderer.ui_text_bold_center.clone());
+            renderer.set_brush_color(text_color);
             let text_rect = rect_f(pos.x - r, pos.y - r, pos.x + r, pos.y + r);
             renderer.rt.DrawText(
                 &wide,
-                &renderer.ui_text_bold_center,
+                &fmt,
                 &text_rect,
                 &renderer.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -1980,10 +1983,12 @@ unsafe fn draw_magnifier(
     );
 
     // Color readout (#RRGGBB or R, G, B)
+    let hex = center_color.to_hex();
+    let rgb = center_color.to_rgb_string();
     let color_str = if state.show_hex {
-        center_color.to_hex()
+        format!("▶ {hex}  RGB {rgb}")
     } else {
-        center_color.to_rgb_string()
+        format!("▶ RGB {rgb}  {hex}")
     };
     let color_wide = to_wide(&color_str);
     renderer.set_brush_color(ColorRgba::rgb(0x8E, 0xD1, 0xFF));

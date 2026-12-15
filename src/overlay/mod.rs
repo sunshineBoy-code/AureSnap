@@ -23,10 +23,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CREATESTRUCTW,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDC_CROSS, IDC_IBEAM,
-    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WM_CHAR,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MSG, SW_SHOW, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_IME_CHAR, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
@@ -120,6 +121,7 @@ enum DragMode {
     MovingSelection { start_cursor: PointI, orig_rect: RectI },
     ResizingSelection { handle: ResizeHandle, orig_rect: RectI },
     DrawingAnnotation,
+    MovingItem(PointI),
 }
 
 struct OverlayController<'a> {
@@ -136,6 +138,7 @@ struct OverlayController<'a> {
     cursor: PointI,
     drag_mode: DragMode,
     show_hex: bool,
+    inspect_pixel: bool,
 
     toolbar: Option<ToolbarLayout>,
     hovered_button: Option<ToolbarAction>,
@@ -145,6 +148,7 @@ struct OverlayController<'a> {
     active_stroke_width: f32,
     doc: AnnotationDoc,
     editing_text: bool,
+    pending_high_surrogate: Option<u16>,
     caret_visible: bool,
 
     done: bool,
@@ -188,6 +192,7 @@ impl<'a> OverlayController<'a> {
             cursor: initial_cursor,
             drag_mode: DragMode::None,
             show_hex: true,
+            inspect_pixel: false,
             toolbar: None,
             hovered_button: None,
             active_tool: AnnotationTool::Select,
@@ -195,6 +200,7 @@ impl<'a> OverlayController<'a> {
             active_stroke_width,
             doc: AnnotationDoc::new(),
             editing_text: false,
+            pending_high_surrogate: None,
             caret_visible: true,
             done: false,
             result: None,
@@ -221,6 +227,18 @@ impl<'a> OverlayController<'a> {
     }
 
     fn finish(&mut self, action: OverlayAction) {
+        if !self.scroll_select_mode
+            && !matches!(
+                action,
+                OverlayAction::Cancelled
+                    | OverlayAction::CopyColor(_)
+                    | OverlayAction::StartScrollCapture { .. }
+            )
+        {
+            if let Some(area) = self.selection_screen_rect() {
+                LAST_REGION.set(Some(area));
+            }
+        }
         self.result = Some(action);
         self.done = true;
     }
@@ -278,6 +296,11 @@ impl<'a> OverlayController<'a> {
         if !self.editing_text {
             return;
         }
+        self.pending_high_surrogate = None;
+        if self.doc.finish_edit(true) {
+            self.editing_text = false;
+            return;
+        }
         let is_empty = matches!(
             self.doc.active().map(|a| &a.kind),
             Some(AnnotationKind::Text { text, .. }) if text.is_empty()
@@ -292,7 +315,10 @@ impl<'a> OverlayController<'a> {
 
     fn cancel_text_if_editing(&mut self) {
         if self.editing_text {
-            self.doc.cancel_active();
+            self.pending_high_surrogate = None;
+            if !self.doc.finish_edit(false) {
+                self.doc.cancel_active();
+            }
             self.editing_text = false;
         }
     }
@@ -398,6 +424,7 @@ impl<'a> OverlayController<'a> {
         self.commit_text_if_editing();
         match action {
             ToolbarAction::Tool(tool) => {
+                self.doc.deselect();
                 if self.active_tool == tool {
                     self.active_tool = AnnotationTool::Select;
                 } else {
@@ -407,6 +434,7 @@ impl<'a> OverlayController<'a> {
             ToolbarAction::Color(idx) => {
                 if let Some(&color) = ColorRgba::PALETTE.get(idx) {
                     self.active_color = color;
+                    self.doc.style(Some(color), None);
                 }
             }
             ToolbarAction::StrokeWidth => {
@@ -417,6 +445,7 @@ impl<'a> OverlayController<'a> {
                     .map(|i| (i + 1) % STROKE_PRESETS.len())
                     .unwrap_or(1);
                 self.active_stroke_width = STROKE_PRESETS[next_idx];
+                self.doc.style(None, Some(self.active_stroke_width));
             }
             ToolbarAction::Undo => {
                 self.doc.undo();
@@ -476,8 +505,40 @@ impl<'a> OverlayController<'a> {
         self.invalidate();
     }
 
+    fn abort_drag(&mut self, release_capture: bool) -> bool {
+        let had_inspect = std::mem::take(&mut self.inspect_pixel);
+        let mode = self.drag_mode;
+        self.drag_mode = DragMode::None;
+        if mode == DragMode::None {
+            return had_inspect;
+        }
+        if release_capture {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        match mode {
+            DragMode::Selecting { .. } => {
+                if let Some(sel) = self.selection {
+                    if sel.width() < 2 || sel.height() < 2 {
+                        self.selection = None;
+                    }
+                }
+                self.sync_toolbar();
+            }
+            DragMode::MovingSelection { .. } | DragMode::ResizingSelection { .. } => {
+                self.sync_toolbar();
+            }
+            DragMode::MovingItem(_) => self.doc.end_move(),
+            DragMode::DrawingAnnotation => self.doc.cancel_active(),
+            DragMode::None => {}
+        }
+        true
+    }
+
     fn on_lbutton_down(&mut self, pt: PointI) {
         self.cursor = pt;
+        self.inspect_pixel = false;
 
         // 1. Check toolbar hit first when selection is active.
         if let Some(tb) = &self.toolbar {
@@ -495,6 +556,7 @@ impl<'a> OverlayController<'a> {
             // Check resize handles first (allowed in any tool except while actively typing? Always commit text first).
             if let Some(handle) = hit_test_handle(sel, pt.x, pt.y, HANDLE_HIT_PAD) {
                 self.commit_text_if_editing();
+                self.doc.deselect();
                 self.drag_mode = DragMode::ResizingSelection {
                     handle,
                     orig_rect: sel,
@@ -509,11 +571,17 @@ impl<'a> OverlayController<'a> {
             // Inside selection:
             if sel.contains(pt.x, pt.y) {
                 if self.active_tool == AnnotationTool::Select {
+                    // Reinsert the label being edited before hit-testing another item.
                     self.commit_text_if_editing();
-                    self.drag_mode = DragMode::MovingSelection {
-                        start_cursor: pt,
-                        orig_rect: sel,
-                    };
+                    if self.doc.select(pt) {
+                        self.drag_mode = DragMode::MovingItem(pt);
+                    } else {
+                        self.doc.deselect();
+                        self.drag_mode = DragMode::MovingSelection {
+                            start_cursor: pt,
+                            orig_rect: sel,
+                        };
+                    }
                     unsafe {
                         SetCapture(self.hwnd);
                     }
@@ -524,8 +592,9 @@ impl<'a> OverlayController<'a> {
                 return;
             }
 
-            // Clicked outside selection: commit text if editing.
+            // Clicked outside selection: commit text if editing and clear annotation selection.
             self.commit_text_if_editing();
+            self.doc.deselect();
             self.invalidate();
             return;
         }
@@ -617,7 +686,7 @@ impl<'a> OverlayController<'a> {
                 self.doc.begin_item(AnnotationItem {
                     kind: AnnotationKind::Mosaic {
                         points: vec![pf],
-                        block_size: self.config.mosaic_block_size.max(2),
+                        block_size: self.config.mosaic_block_size.clamp(2, 256),
                     },
                     color: self.active_color,
                     stroke_width: self.active_stroke_width,
@@ -707,6 +776,12 @@ impl<'a> OverlayController<'a> {
                 ));
                 self.sync_toolbar();
             }
+            DragMode::MovingItem(start) => {
+                if let Some(area) = self.selection {
+                    self.doc
+                        .transform_selected(clamped.x - start.x, clamped.y - start.y, 1., area);
+                }
+            }
             DragMode::DrawingAnnotation => {
                 let pf = PointF::new(clamped.x as f32, clamped.y as f32);
                 let shift_held = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
@@ -755,6 +830,7 @@ impl<'a> OverlayController<'a> {
             DragMode::MovingSelection { .. } | DragMode::ResizingSelection { .. } => {
                 self.sync_toolbar();
             }
+            DragMode::MovingItem(_) => self.doc.end_move(),
             DragMode::DrawingAnnotation => {
                 self.doc.commit_active();
             }
@@ -765,6 +841,7 @@ impl<'a> OverlayController<'a> {
     }
 
     fn on_lbutton_dblclk(&mut self, pt: PointI) {
+        self.inspect_pixel = false;
         if self.scroll_select_mode {
             return;
         }
@@ -775,6 +852,20 @@ impl<'a> OverlayController<'a> {
         }
         if let Some(sel) = self.selection {
             if sel.contains(pt.x, pt.y) {
+                if self.active_tool == AnnotationTool::Select && self.doc.select(pt) {
+                    if self.doc.edit_text() {
+                        self.editing_text = true;
+                        self.caret_visible = true;
+                        self.update_ime_position();
+                    }
+                    self.invalidate();
+                    return;
+                }
+                if self.active_tool == AnnotationTool::Select {
+                    self.doc.deselect();
+                    self.invalidate();
+                    return;
+                }
                 if let Some((img, _, _)) = self.finalize_image() {
                     self.finish(OverlayAction::CopyToClipboard(img));
                 }
@@ -783,6 +874,7 @@ impl<'a> OverlayController<'a> {
     }
 
     fn on_rbutton_up(&mut self) {
+        self.abort_drag(true);
         if self.scroll_select_mode {
             self.finish(OverlayAction::Cancelled);
             return;
@@ -811,7 +903,10 @@ impl<'a> OverlayController<'a> {
         }
         let spec = &self.config.copy_color_hotkey;
         // Shift switches the magnifier format and may still be held when C is pressed.
-        let format_shift = self.selection.is_none() && shift && !ctrl && !alt
+        let format_shift = shift
+            && !ctrl
+            && !alt
+            && (self.selection.is_none() || self.inspect_pixel)
             && config::matches_hotkey(spec, vk_u32, false, false, false);
         if format_shift || config::matches_hotkey(spec, vk_u32, ctrl, shift, alt) {
             let c = self
@@ -834,8 +929,6 @@ impl<'a> OverlayController<'a> {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
-        let vk_u32 = vk.0 as u32;
-
         if self.editing_text {
             match vk {
                 VK_ESCAPE => {
@@ -852,8 +945,46 @@ impl<'a> OverlayController<'a> {
             }
         }
 
+        if matches!(self.drag_mode, DragMode::MovingItem(_)) {
+            return true;
+        }
+        if self.doc.selected_bounds().is_some() && !ctrl && !alt {
+            match vk.0 {
+                0x2e => self.doc.delete_selected(),
+                0x1b => self.doc.deselect(),
+                0xbb | 0x6b | 0xbd | 0x6d => {
+                    if let Some(area) = self.selection {
+                        let k = if matches!(vk.0, 0xbb | 0x6b) {
+                            1.1
+                        } else {
+                            1. / 1.1
+                        };
+                        self.doc.transform_selected(0, 0, k, area);
+                        self.doc.end_move();
+                    }
+                }
+                _ => return self.handle_selection_key(vk, is_repeat, ctrl, shift, alt),
+            }
+            self.invalidate();
+            return true;
+        }
+        self.handle_selection_key(vk, is_repeat, ctrl, shift, alt)
+    }
+
+    fn handle_selection_key(
+        &mut self,
+        vk: VIRTUAL_KEY,
+        is_repeat: bool,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    ) -> bool {
+        let vk_u32 = vk.0 as u32;
         if vk == VK_ESCAPE {
-            if self.doc.active().is_some() {
+            if self.drag_mode == DragMode::DrawingAnnotation {
+                self.abort_drag(true);
+                self.invalidate();
+            } else if self.doc.active().is_some() {
                 self.doc.cancel_active();
                 self.invalidate();
             } else {
@@ -867,7 +998,16 @@ impl<'a> OverlayController<'a> {
                 let pf = PointF::new(self.cursor.x as f32, self.cursor.y as f32);
                 self.update_active_annotation_point(pf, true);
                 self.invalidate();
-            } else if !is_repeat {
+            } else if !is_repeat
+                && !ctrl
+                && !alt
+                && (self.selection.is_none()
+                    || self.inspect_pixel
+                    || matches!(
+                        self.drag_mode,
+                        DragMode::Selecting { .. } | DragMode::ResizingSelection { .. }
+                    ))
+            {
                 self.show_hex = !self.show_hex;
                 self.invalidate();
             }
@@ -956,6 +1096,31 @@ impl<'a> OverlayController<'a> {
             }
         }
 
+        if self.selection.is_none()
+            && self.drag_mode == DragMode::None
+            && !ctrl
+            && !alt
+            && vk.0 == u16::from(b'R')
+        {
+            self.selection = LAST_REGION
+                .get()
+                .and_then(|r| restore_area(r, &self.screen));
+            self.sync_toolbar();
+            self.invalidate();
+            return true;
+        }
+        if self.selection.is_some() && !ctrl && !alt && self.drag_mode == DragMode::None {
+            if vk.0 == u16::from(b'V') {
+                self.active_tool = AnnotationTool::Select;
+                self.invalidate();
+                return true;
+            }
+            if vk.0 == 0x20 {
+                self.inspect_pixel = true;
+                self.invalidate();
+                return true;
+            }
+        }
         if vk == VK_RETURN && !ctrl && !alt {
             if let Some((img, _, _)) = self.finalize_image() {
                 self.finish(OverlayAction::CopyToClipboard(img));
@@ -963,8 +1128,7 @@ impl<'a> OverlayController<'a> {
             return true;
         }
 
-        // Arrow-key 1px (or Shift+Arrow 10px) selection nudge.
-        if !ctrl && !alt {
+        if self.drag_mode == DragMode::None && !(ctrl && alt) {
             let step = if shift { 10 } else { 1 };
             let delta = match vk {
                 VK_LEFT => Some((-step, 0)),
@@ -974,7 +1138,14 @@ impl<'a> OverlayController<'a> {
                 _ => None,
             };
             if let (Some((dx, dy)), Some(sel)) = (delta, self.selection) {
-                self.selection = Some(move_rect_clamped(sel, dx, dy, self.screen_bounds));
+                if !ctrl && !alt && self.doc.selected_bounds().is_some() {
+                    self.doc.transform_selected(dx, dy, 1., sel);
+                    self.doc.end_move();
+                } else {
+                    self.doc.deselect();
+                    self.selection =
+                        Some(adjust_region(sel, dx, dy, ctrl, alt, self.screen_bounds));
+                }
                 self.sync_toolbar();
                 self.invalidate();
                 return true;
@@ -985,6 +1156,10 @@ impl<'a> OverlayController<'a> {
     }
 
     fn on_key_up(&mut self, vk: VIRTUAL_KEY) {
+        if vk.0 == 0x20 {
+            self.inspect_pixel = false;
+            self.invalidate();
+        }
         if vk == VK_SHIFT && self.drag_mode == DragMode::DrawingAnnotation {
             let pf = PointF::new(self.cursor.x as f32, self.cursor.y as f32);
             self.update_active_annotation_point(pf, false);
@@ -996,7 +1171,20 @@ impl<'a> OverlayController<'a> {
         if !self.editing_text {
             return;
         }
-        let Some(ch) = char::from_u32(ch_code) else {
+        // Unicode windows receive supplementary characters in two WM_CHAR messages.
+        let high = self.pending_high_surrogate.take();
+        let scalar = match ch_code {
+            0xd800..=0xdbff => {
+                self.pending_high_surrogate = Some(ch_code as u16);
+                return;
+            }
+            0xdc00..=0xdfff => {
+                let Some(high) = high else { return };
+                0x10000 + ((u32::from(high) - 0xd800) << 10) + (ch_code - 0xdc00)
+            }
+            _ => ch_code,
+        };
+        let Some(ch) = char::from_u32(scalar) else {
             return;
         };
         match ch {
@@ -1033,7 +1221,8 @@ impl<'a> OverlayController<'a> {
             let _ = BeginPaint(self.hwnd, &mut ps);
         }
 
-        let show_magnifier = self.selection.is_none()
+        let show_magnifier = self.inspect_pixel
+            || self.selection.is_none()
             || matches!(
                 self.drag_mode,
                 DragMode::Selecting { .. } | DragMode::ResizingSelection { .. }
@@ -1048,6 +1237,21 @@ impl<'a> OverlayController<'a> {
             );
         let top_banner = if self.scroll_select_mode {
             Some(SCROLL_SELECT_BANNER_HINT)
+        } else if self.selection.is_none()
+            && LAST_REGION
+                .get()
+                .and_then(|r| restore_area(r, &self.screen))
+                .is_some()
+        {
+            Some("R  重复上次截图区域")
+        } else if self.active_tool != AnnotationTool::Select
+            && !self.doc.items().is_empty()
+            && !self.editing_text
+            && self.drag_mode == DragMode::None
+        {
+            Some("V  选择并编辑标注")
+        } else if self.doc.selected_bounds().is_some() {
+            Some("拖动移动  ·  + / - 缩放  ·  Delete 删除  ·  双击文字编辑  ·  Esc 取消选中")
         } else {
             None
         };
@@ -1134,14 +1338,30 @@ impl<'a> OverlayController<'a> {
     }
 }
 
-/// Runs the full-virtual-screen capture overlay modal loop and returns the user's
-/// completed `OverlayAction`.
+thread_local! { static LAST_REGION:std::cell::Cell<Option<RectI>>=const{std::cell::Cell::new(None)}; }
+
+/// Returns `true` if a previous capture region is recorded for repeat capture.
+pub fn has_last_region() -> bool {
+    LAST_REGION.get().is_some()
+}
+
+fn restore_area(r: RectI, screen: &CapturedImage) -> Option<RectI> {
+    let area = RectI::from_xywh(
+        r.left - screen.origin_x,
+        r.top - screen.origin_y,
+        r.width(),
+        r.height(),
+    );
+    let bounds = RectI::from_xywh(0, 0, screen.width as i32, screen.height as i32);
+    (area.intersect(&bounds) == area && !area.is_empty()).then_some(area)
+}
+
 pub fn run_capture_overlay(
     screen: CapturedImage,
     detector: WindowDetector,
     config: &AppConfig,
 ) -> Result<OverlayAction, String> {
-    run_overlay_internal(screen, detector, config, false)
+    run_overlay_internal(screen, detector, config, false, None)
 }
 
 /// Runs the capture overlay in scroll-region selection mode and returns the chosen
@@ -1151,10 +1371,34 @@ pub fn run_scroll_region_selector(
     detector: WindowDetector,
     config: &AppConfig,
 ) -> Result<Option<RectI>, String> {
-    match run_overlay_internal(screen, detector, config, true)? {
+    match run_overlay_internal(screen, detector, config, true, None)? {
         OverlayAction::StartScrollCapture { region_screen } => Ok(Some(region_screen)),
         _ => Ok(None),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Desktop integration tests cancel before any input or clipboard/history writes.
+    pub(crate) static CANCEL_ON_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static OPENED_SELECTION: std::cell::Cell<Option<Option<RectI>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_last_region_for_test(region: Option<RectI>) {
+    LAST_REGION.set(region);
+}
+
+pub fn repeat_capture(
+    screen: CapturedImage,
+    detector: WindowDetector,
+    config: &AppConfig,
+) -> Result<OverlayAction, String> {
+    let area = LAST_REGION
+        .get()
+        .and_then(|r| restore_area(r, &screen))
+        .ok_or("没有可用的上次选区，请先完成一次普通截图")?;
+    run_overlay_internal(screen, detector, config, false, Some(area))
 }
 
 fn run_overlay_internal(
@@ -1162,6 +1406,7 @@ fn run_overlay_internal(
     detector: WindowDetector,
     config: &AppConfig,
     scroll_select_mode: bool,
+    initial: Option<RectI>,
 ) -> Result<OverlayAction, String> {
     if screen.width == 0 || screen.height == 0 {
         return Err("cannot run capture overlay on empty screen image".to_string());
@@ -1196,12 +1441,10 @@ fn run_overlay_internal(
     let width = screen.width as i32;
     let height = screen.height as i32;
 
-    let ctrl_ptr = Box::into_raw(Box::new(RefCell::new(OverlayController::new(
-        screen,
-        detector,
-        config,
-        scroll_select_mode,
-    ))));
+    let mut controller = OverlayController::new(screen, detector, config, scroll_select_mode);
+    controller.selection = initial;
+    controller.sync_toolbar();
+    let ctrl_ptr = Box::into_raw(Box::new(RefCell::new(controller)));
     let hwnd = match unsafe {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -1247,6 +1490,13 @@ fn run_overlay_internal(
         let _ = SetFocus(hwnd);
         SetTimer(hwnd, CARET_TIMER_ID, CARET_BLINK_MS, None);
         (*ctrl_ptr).borrow().invalidate();
+        #[cfg(test)]
+        if CANCEL_ON_OPEN.take() {
+            OPENED_SELECTION.set(Some((*ctrl_ptr).borrow().selection));
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(1),
+            );
+        }
     }
 
     let mut msg = MSG::default();
@@ -1266,17 +1516,24 @@ fn run_overlay_internal(
         }
         unsafe {
             // Recover the original key before TranslateMessage hands it to the IME.
-            if msg.hwnd == hwnd && msg.message == WM_KEYDOWN
-                && msg.wParam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_PROCESSKEY.0 as usize
+            if msg.hwnd == hwnd
+                && msg.message == WM_KEYDOWN
+                && msg.wParam.0
+                    == windows::Win32::UI::Input::KeyboardAndMouse::VK_PROCESSKEY.0 as usize
             {
-                let key = windows::Win32::UI::Input::Ime::ImmGetVirtualKey(hwnd);
-                if (*ctrl_ptr).borrow_mut().try_copy_color(
-                    key,
-                    GetKeyState(VK_CONTROL.0 as i32) < 0,
-                    GetKeyState(VK_SHIFT.0 as i32) < 0,
-                    GetKeyState(VK_MENU.0 as i32) < 0,
-                ) {
-                    continue;
+                let not_editing = !(*ctrl_ptr).borrow().editing_text;
+                if not_editing {
+                    let key = windows::Win32::UI::Input::Ime::ImmGetVirtualKey(hwnd);
+                    if key != 0
+                        && key != u32::from(
+                            windows::Win32::UI::Input::KeyboardAndMouse::VK_PROCESSKEY.0,
+                        )
+                        && (*ctrl_ptr)
+                            .borrow_mut()
+                            .on_key_down(VIRTUAL_KEY(key as u16), msg.lParam)
+                    {
+                        continue;
+                    }
                 }
             }
             let _ = TranslateMessage(&msg);
@@ -1356,6 +1613,31 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE | WM_DISPLAYCHANGE => {
+            // The modal loop owns destruction. Also discard a stale desktop on mode changes.
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                ctrl.abort_drag(true);
+                ctrl.finish(OverlayAction::Cancelled);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                if ctrl.abort_drag(false) {
+                    ctrl.invalidate();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            if let Ok(mut ctrl) = cell.try_borrow_mut() {
+                ctrl.pending_high_surrogate = None;
+                if ctrl.abort_drag(true) {
+                    ctrl.invalidate();
+                }
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let handled = if let Ok(mut ctrl) = cell.try_borrow_mut() {
                 ctrl.on_key_down(VIRTUAL_KEY(wparam.0 as u16), lparam)
@@ -1380,7 +1662,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_CHAR => {
+        // Consume committed UTF-16 units synchronously. DefWindowProc would queue
+        // WM_CHAR after an already pending tool switch, dropping the last word.
+        WM_CHAR | WM_IME_CHAR => {
             if let Ok(mut ctrl) = cell.try_borrow_mut() {
                 ctrl.on_char(wparam.0 as u32);
             }
@@ -1457,6 +1741,19 @@ fn constrain_angle_45(start: PointF, end: PointF) -> PointF {
 
 /// Moves `rect` by `(dx, dy)` while preserving its width and height and keeping
 /// it completely inside `bounds`.
+fn adjust_region(mut r: RectI, dx: i32, dy: i32, far: bool, near: bool, b: RectI) -> RectI {
+    if far {
+        r.right = (r.right + dx).clamp(r.left + 1, b.right);
+        r.bottom = (r.bottom + dy).clamp(r.top + 1, b.bottom);
+    } else if near {
+        r.left = (r.left + dx).clamp(b.left, r.right - 1);
+        r.top = (r.top + dy).clamp(b.top, r.bottom - 1);
+    } else {
+        return move_rect_clamped(r, dx, dy, b);
+    }
+    r
+}
+
 fn move_rect_clamped(rect: RectI, dx: i32, dy: i32, bounds: RectI) -> RectI {
     let r = rect.normalized();
     let w = r.width().min(bounds.width());
@@ -1526,8 +1823,57 @@ fn resize_rect_clamped(
 }
 
 #[cfg(test)]
+mod interaction_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_uses_new_pixels_and_never_keeps_cancelled_area() {
+        let cfg = AppConfig::default();
+        let screen = CapturedImage {
+            origin_x: -100,
+            origin_y: 10,
+            width: 100,
+            height: 80,
+            bgra: vec![9; 32000],
+        };
+        let mut ctrl =
+            OverlayController::new(screen, WindowDetector::from_rects(vec![]), &cfg, false);
+        ctrl.selection = Some(RectI::new(10, 10, 60, 60));
+        ctrl.finish(OverlayAction::Ai(ctrl.screen.clone()));
+        ctrl.selection = Some(RectI::new(2, 2, 4, 4));
+        ctrl.finish(OverlayAction::Cancelled);
+        ctrl.screen.bgra.fill(123);
+        ctrl.selection = restore_area(LAST_REGION.take().unwrap(), &ctrl.screen);
+        let (img, x, y) = ctrl.finalize_image().unwrap();
+        assert_eq!((x, y, img.width, img.height), (-90, 20, 50, 50));
+        assert_eq!(img.bgra[0], 123);
+    }
+
+    #[test]
+    fn repeat_and_adjust_edges() {
+        let screen = CapturedImage {
+            origin_x: -100,
+            origin_y: 10,
+            width: 100,
+            height: 80,
+            bgra: vec![0; 32000],
+        };
+        let bounds = RectI::new(0, 0, 100, 80);
+        let r = restore_area(RectI::new(-80, 20, -40, 70), &screen).unwrap();
+        assert_eq!(r, RectI::new(20, 10, 60, 60));
+        assert!(restore_area(RectI::new(-110, 20, -40, 70), &screen).is_none());
+        assert_eq!(
+            adjust_region(r, 100, -100, true, false, bounds),
+            RectI::new(20, 10, 100, 11)
+        );
+        assert_eq!(
+            adjust_region(r, 100, -100, false, true, bounds),
+            RectI::new(59, 0, 60, 60)
+        );
+    }
 
     #[test]
     fn copy_hover_color_without_selection() {

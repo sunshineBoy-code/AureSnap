@@ -1,8 +1,11 @@
 //! Vector annotation model, undo/redo history, and CPU rasterization.
 
+mod edit;
 pub mod raster;
+use edit::Change;
 
 pub use raster::composite_annotations;
+pub(crate) use raster::mosaic_spans;
 
 use crate::types::{ColorRgba, PointF};
 
@@ -13,6 +16,23 @@ pub const HIGHLIGHTER_ALPHA: f32 = 0.38;
 #[inline]
 pub fn highlighter_width(stroke_width: f32) -> f32 {
     (stroke_width * 4.5).max(14.0)
+}
+
+/// Computes the brush radius for a mosaic stroke from the base stroke width and block size.
+#[inline]
+pub fn mosaic_radius(stroke_width: f32, block_size: u32) -> f32 {
+    (stroke_width * 3.0).max(block_size.max(2) as f32).max(12.0)
+}
+
+/// Computes the font size in pixels for a step-number badge of `radius` and digit count `digits`.
+#[inline]
+pub fn step_number_font_size(radius: f32, digits: usize) -> f32 {
+    let scale = match digits {
+        0 | 1 => 1.25,
+        2 => 1.05,
+        _ => 0.85,
+    };
+    (radius.max(8.0) * scale).max(10.0)
 }
 
 /// Active annotation drawing tool.
@@ -103,7 +123,11 @@ impl AnnotationItem {
 #[derive(Debug, Default, Clone)]
 pub struct AnnotationDoc {
     items: Vec<AnnotationItem>,
-    redo_stack: Vec<AnnotationItem>,
+    undo_stack: Vec<Change>,
+    redo_stack: Vec<Change>,
+    selected: Option<usize>,
+    original: Option<AnnotationItem>,
+    text_index: Option<usize>,
     active: Option<AnnotationItem>,
 }
 
@@ -139,8 +163,7 @@ impl AnnotationDoc {
     pub fn commit_active(&mut self) {
         if let Some(item) = self.active.take() {
             if !item.is_degenerate() {
-                self.items.push(item);
-                self.redo_stack.clear();
+                self.push(item);
             }
         }
     }
@@ -152,33 +175,32 @@ impl AnnotationDoc {
 
     /// Directly appends an annotation item and clears the redo stack.
     pub fn push(&mut self, item: AnnotationItem) {
-        self.items.push(item);
-        self.redo_stack.clear();
+        self.apply(Change::Insert(self.items.len(), item));
     }
 
     /// Undoes the most recently committed annotation. Returns `true` if an item was undone.
     pub fn undo(&mut self) -> bool {
-        if let Some(item) = self.items.pop() {
-            self.redo_stack.push(item);
-            true
-        } else {
-            false
-        }
+        self.end_move();
+        let Some(change) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.selected = None;
+        self.redo_stack.push(change.run(&mut self.items));
+        true
     }
-
-    /// Re-applies the most recently undone annotation. Returns `true` if an item was redone.
     pub fn redo(&mut self) -> bool {
-        if let Some(item) = self.redo_stack.pop() {
-            self.items.push(item);
-            true
-        } else {
-            false
-        }
+        self.end_move();
+        let Some(change) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.selected = None;
+        self.undo_stack.push(change.run(&mut self.items));
+        true
     }
 
     /// Returns `true` if at least one committed annotation can be undone.
     pub fn can_undo(&self) -> bool {
-        !self.items.is_empty()
+        !self.undo_stack.is_empty()
     }
 
     /// Returns `true` if at least one undone annotation can be redone.
@@ -186,21 +208,17 @@ impl AnnotationDoc {
         !self.redo_stack.is_empty()
     }
 
-    /// Returns `1 + count` of existing committed `StepNumber` annotations.
+    /// Deleting a middle step must not reuse a number still visible.
     pub fn next_step_number(&self) -> u32 {
-        let count = self
-            .items
-            .iter()
-            .filter(|item| matches!(item.kind, AnnotationKind::StepNumber { .. }))
-            .count();
-        (count as u32).saturating_add(1)
+        self.items.iter().filter_map(|item| match item.kind {
+            AnnotationKind::StepNumber { number, .. } => Some(number),
+            _ => None,
+        }).max().unwrap_or(0).saturating_add(1)
     }
 
     /// Clears all committed items, redo history, and any active item.
     pub fn clear(&mut self) {
-        self.items.clear();
-        self.redo_stack.clear();
-        self.active = None;
+        *self = Self::default();
     }
 }
 

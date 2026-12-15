@@ -1,6 +1,6 @@
 [package]
 name = "hg-prism"
-version = "1.5.1"
+version = "1.6.0"
 edition = "2021"
 license = "MIT"
 description = "HG Prism — Lightweight native Windows screenshot, annotation, OCR, scrolling capture, translation, and screen-pinning tool"
@@ -56,6 +56,9 @@ toml = "0.8"
 toml_edit = "0.22"
 png = "0.17"
 jpeg-encoder = "0.6"
+
+[dev-dependencies]
+windows = { version = "0.58", features = ["Win32_System_ProcessStatus", "Win32_System_Diagnostics_ToolHelp"] }
 
 [profile.release]
 lto = "thin"

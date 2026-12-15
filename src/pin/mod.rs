@@ -1,11 +1,10 @@
 //! Always-on-top floating pinned screenshot windows rendered with Direct2D.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{mpsc, Arc, Once};
 
 use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -46,7 +45,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackPopupMenu, CREATESTRUCTW, CS_DBLCLKS, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW,
@@ -83,12 +82,6 @@ const IDM_PIN_OCR: u32 = 2008;
 const IDM_PIN_TRANSLATE: u32 = 2009;
 const IDM_PIN_COPY_SELECTED_TEXT: u32 = 2010;
 const IDM_PIN_TRANSLATE_SELECTED_TEXT: u32 = 2011;
-
-static PIN_OCR_RESULTS: OnceLock<Mutex<HashMap<isize, Vec<OcrLineBox>>>> = OnceLock::new();
-
-fn pin_ocr_store() -> &'static Mutex<HashMap<isize, Vec<OcrLineBox>>> {
-    PIN_OCR_RESULTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 const HUD_TIMER_ID: usize = 1;
 const HUD_DURATION_MS: u32 = 900;
@@ -242,11 +235,12 @@ impl PinManager {
         let ocr_img = img.clone();
         let ocr_lang = config.ocr_language.clone();
 
-        let state = Box::new(RefCell::new(PinWindowState {
+        let (ocr_tx, ocr_rx) = mpsc::channel();
+        let state = RefCell::new(PinWindowState {
             hwnd: HWND::default(),
             owner_hwnd: self.owner_hwnd,
             config: config.clone(),
-            registry: Rc::clone(&self.windows),
+            ocr_rx,
             factory,
             dwrite_factory,
             render_target: None,
@@ -279,9 +273,11 @@ impl PinManager {
             dragging: false,
             drag_offset_x: 0,
             drag_offset_y: 0,
-        }));
-
-        let state_ptr = Box::into_raw(state);
+        });
+        let pin = Rc::new(PinWindow {
+            registry: Rc::clone(&self.windows),
+            state,
+        });
         let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
 
         let hwnd = unsafe {
@@ -297,18 +293,16 @@ impl PinManager {
                 HWND::default(),
                 None,
                 hinstance,
-                Some(state_ptr as *const core::ffi::c_void),
+                Some(ptr::from_ref(&pin).cast()),
             )
         };
 
         let hwnd = match hwnd {
             Ok(h) if !h.is_invalid() => h,
             Ok(_) => {
-                unsafe { drop(Box::from_raw(state_ptr)) };
                 return Err("CreateWindowExW returned invalid HWND for pin window".to_string());
             }
             Err(e) => {
-                unsafe { drop(Box::from_raw(state_ptr)) };
                 return Err(format!("CreateWindowExW failed for pin window: {e}"));
             }
         };
@@ -332,20 +326,10 @@ impl PinManager {
         let hwnd_raw = hwnd.0 as isize;
         std::thread::spawn(move || {
             if let Ok(result) = ocr::recognize_image_detailed(&ocr_img, &ocr_lang) {
-                if !result.lines.is_empty() {
+                // Each window receives only its own result, even when Windows reuses HWNDs.
+                if !result.lines.is_empty() && ocr_tx.send(result.lines).is_ok() {
                     let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-                    if unsafe { IsWindow(target).as_bool() } {
-                        if let Ok(mut map) = pin_ocr_store().lock() {
-                            map.insert(hwnd_raw, result.lines);
-                        }
-                        if unsafe { IsWindow(target).as_bool() } {
-                            let _ = unsafe {
-                                PostMessageW(target, WM_PIN_OCR_READY, WPARAM(0), LPARAM(0))
-                            };
-                        } else if let Ok(mut map) = pin_ocr_store().lock() {
-                            map.remove(&hwnd_raw);
-                        }
-                    }
+                    let _ = unsafe { PostMessageW(target, WM_PIN_OCR_READY, WPARAM(0), LPARAM(0)) };
                 }
             }
         });
@@ -410,11 +394,26 @@ fn ensure_pin_window_class() -> Result<(), String> {
     }
 }
 
+struct PinWindow {
+    registry: Rc<RefCell<Vec<HWND>>>,
+    state: RefCell<PinWindowState>,
+}
+
+// Only called for this thread's pin windows. Hold a reference across nested window messages.
+unsafe fn pin_for_hwnd(hwnd: HWND) -> Option<Rc<PinWindow>> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PinWindow;
+    if ptr.is_null() {
+        return None;
+    }
+    Rc::increment_strong_count(ptr);
+    Some(Rc::from_raw(ptr))
+}
+
 struct PinWindowState {
     hwnd: HWND,
     owner_hwnd: HWND,
     config: AppConfig,
-    registry: Rc<RefCell<Vec<HWND>>>,
+    ocr_rx: mpsc::Receiver<Vec<OcrLineBox>>,
     factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     render_target: Option<ID2D1HwndRenderTarget>,
@@ -1032,11 +1031,8 @@ fn pin_run_ocr(hwnd: HWND, cell: &RefCell<PinWindowState>, auto_translate: bool)
     crate::ui::result_window::recognize_selection(owner_hwnd, img, auto_translate, current);
 }
 
-fn pin_close_all(cell: &RefCell<PinWindowState>) {
-    let handles: Vec<HWND> = match cell.try_borrow() {
-        Ok(state) => state.registry.borrow().clone(),
-        Err(_) => return,
-    };
+fn pin_close_all(pin: &PinWindow) {
+    let handles = pin.registry.borrow().clone();
     for h in handles {
         unsafe {
             let _ = DestroyWindow(h);
@@ -1048,7 +1044,8 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
+fn show_pin_context_menu(hwnd: HWND, pin: &PinWindow) {
+    let cell = &pin.state;
     let (click_through, collapsed, copy_hk, save_hk, ocr_hk, translate_hk, selected_text) = cell
         .try_borrow()
         .map(|s| {
@@ -1184,6 +1181,9 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
         selected.0 as u32
     };
 
+    if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != ptr::from_ref(pin) as isize {
+        return;
+    }
     match cmd {
         IDM_PIN_COPY_SELECTED_TEXT => {
             if !selected_text.is_empty() {
@@ -1247,7 +1247,7 @@ fn show_pin_context_menu(hwnd: HWND, cell: &RefCell<PinWindowState>) {
         IDM_PIN_CLOSE => unsafe {
             let _ = DestroyWindow(hwnd);
         },
-        IDM_PIN_CLOSE_ALL => pin_close_all(cell),
+        IDM_PIN_CLOSE_ALL => pin_close_all(pin),
         _ => {}
     }
 }
@@ -1355,32 +1355,28 @@ unsafe extern "system" fn pin_wnd_proc(
 ) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let state_ptr = cs.lpCreateParams as *mut RefCell<PinWindowState>;
-        if !state_ptr.is_null() {
-            (*state_ptr).borrow_mut().hwnd = hwnd;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        }
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PinWindowState>;
-    if state_ptr.is_null() {
+        let Some(pin) = (cs.lpCreateParams as *const Rc<PinWindow>).as_ref() else {
+            return LRESULT(0);
+        };
+        pin.state.borrow_mut().hwnd = hwnd;
+        // CreateWindowExW may fail before or after this point. The caller owns a separate Rc.
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(pin.clone()) as isize);
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
     if msg == WM_NCDESTROY {
-        if let Ok(mut map) = pin_ocr_store().lock() {
-            map.remove(&(hwnd.0 as isize));
+        let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const PinWindow;
+        if !ptr.is_null() {
+            let pin = Rc::from_raw(ptr);
+            pin.registry.borrow_mut().retain(|&h| h != hwnd);
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let mut state = Box::from_raw(state_ptr as *mut RefCell<PinWindowState>).into_inner();
-        state.discard_device_resources();
-        state.registry.borrow_mut().retain(|&h| h != hwnd);
-        drop(state);
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    let cell = &*state_ptr;
+    let Some(pin) = pin_for_hwnd(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    let cell = &pin.state;
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1515,36 +1511,37 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            let (release_capture, needs_redraw) = if let Ok(mut state) = cell.try_borrow_mut() {
-                if state.selecting_text {
-                    state.selecting_text = false;
-                    if state.selected_text.is_empty() {
-                        state.text_sel_start = None;
-                        state.text_sel_end = None;
-                    }
-                    (true, true)
-                } else if state.dragging {
-                    state.dragging = false;
-                    (true, false)
-                } else {
-                    (false, false)
-                }
-            } else {
-                (false, false)
+        WM_LBUTTONUP | WM_CAPTURECHANGED | WM_KILLFOCUS | WM_ACTIVATE => {
+            let focused = match msg {
+                WM_KILLFOCUS => Some(false),
+                WM_ACTIVATE => Some((wparam.0 & 0xFFFF) != 0),
+                _ => None,
             };
-            if release_capture {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return LRESULT(0);
+            };
+            if let Some(active) = focused {
+                state.is_focused = active;
+            }
+            let mut redraw = focused.is_some();
+            if focused != Some(true) {
+                state.dragging = false;
+                if std::mem::take(&mut state.selecting_text) {
+                    if state.selected_text.is_empty() {
+                        state.clear_text_selection();
+                    }
+                    redraw = true;
+                }
+            }
+            // ReleaseCapture sends WM_CAPTURECHANGED synchronously.
+            drop(state);
+            if focused != Some(true) && msg != WM_CAPTURECHANGED
+                && windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd
+            {
                 let _ = ReleaseCapture();
             }
-            if needs_redraw {
+            if redraw {
                 let _ = InvalidateRect(hwnd, None, false);
-            }
-            LRESULT(0)
-        }
-        WM_CAPTURECHANGED => {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.dragging = false;
-                state.selecting_text = false;
             }
             LRESULT(0)
         }
@@ -1566,27 +1563,12 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            show_pin_context_menu(hwnd, cell);
+            show_pin_context_menu(hwnd, &pin);
             LRESULT(0)
         }
         WM_SETFOCUS => {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.is_focused = true;
-            }
-            let _ = InvalidateRect(hwnd, None, false);
-            LRESULT(0)
-        }
-        WM_KILLFOCUS => {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.is_focused = false;
-            }
-            let _ = InvalidateRect(hwnd, None, false);
-            LRESULT(0)
-        }
-        WM_ACTIVATE => {
-            let active = (wparam.0 & 0xFFFF) != 0;
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.is_focused = active;
             }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
@@ -1784,12 +1766,8 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_PIN_OCR_READY => {
-            let lines = pin_ocr_store()
-                .lock()
-                .ok()
-                .and_then(|mut map| map.remove(&(hwnd.0 as isize)));
-            if let Some(lines) = lines {
-                if let Ok(mut state) = cell.try_borrow_mut() {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if let Ok(lines) = state.ocr_rx.try_recv() {
                     state.ocr_lines = lines;
                 }
             }
@@ -2100,6 +2078,121 @@ pub fn render_text_to_pin_image(text: &str) -> Result<CapturedImage, String> {
 mod tests {
     use super::*;
     use crate::types::ColorRgba;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+    #[test]
+    #[ignore = "requires a desktop for the native pin window"]
+    fn native_pin_interrupted_drag_and_text_selection() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        let mut manager = PinManager::new();
+        let image = CapturedImage {
+            origin_x: 0,
+            origin_y: 0,
+            width: 100,
+            height: 80,
+            bgra: vec![255; 100 * 80 * 4],
+        };
+        manager.create_pin(image, 80, 100, &AppConfig::default()).unwrap();
+        let hwnd = manager.windows.borrow()[0];
+        unsafe {
+            let pin = pin_for_hwnd(hwnd).unwrap();
+            let cell = &pin.state;
+            cell.borrow_mut().ocr_lines.push(ocr::OcrLineBox {
+                text: "test".into(),
+                x: 0., y: 0., w: 40., h: 20., words: Vec::new(),
+            });
+            for (x, selecting) in [(70, false), (10, true)] {
+                for event in [WM_KILLFOCUS, WM_ACTIVATE, WM_CAPTURECHANGED,
+                    windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE] {
+                    SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), LPARAM((10 << 16) | x));
+                    assert_eq!(GetCapture(), hwnd);
+                    assert_eq!(cell.borrow().selecting_text, selecting);
+                    assert_eq!(cell.borrow().dragging, !selecting);
+                    if event == WM_CAPTURECHANGED {
+                        ReleaseCapture().unwrap();
+                    } else {
+                        SendMessageW(hwnd, event, WPARAM(0), LPARAM(0));
+                    }
+                    let state = cell.borrow();
+                    assert!(!state.dragging && !state.selecting_text, "event={event} selecting={selecting}");
+                    assert!(state.text_sel_start.is_none() && state.text_sel_end.is_none());
+                    assert_ne!(GetCapture(), hwnd);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a desktop for nested pin destruction"]
+    fn native_pin_nested_close_detaches_registry_and_late_ocr() {
+        let mut manager = PinManager::new();
+        let image = render_text_to_pin_image("Hello").unwrap();
+        manager.create_pin(image, 0, 0, &AppConfig::default()).unwrap();
+        let hwnd = manager.windows.borrow()[0];
+        let pin = unsafe { pin_for_hwnd(hwnd).unwrap() };
+        let weak = Rc::downgrade(&pin);
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut state = pin.state.borrow_mut();
+            state.ocr_rx = rx;
+            manager.close_all();
+            assert_eq!(manager.count(), 0);
+            assert!(!unsafe { IsWindow(hwnd) }.as_bool());
+            assert_eq!(state.hwnd, hwnd);
+        }
+        drop(pin);
+        assert!(weak.upgrade().is_none());
+        assert!(tx.send(Vec::new()).is_err());
+    }
+
+    #[test]
+    #[ignore = "native pin, live OCR and Direct2D stress"]
+    fn stress_pin_lifecycle() {
+        let mut manager = PinManager::new();
+        let cfg = AppConfig::default();
+        let image = Arc::new(CapturedImage {
+            origin_x: 0, origin_y: 0, width: 100, height: 80,
+            bgra: vec![255; 100 * 80 * 4],
+        });
+        crate::stress_tests::measure("pin", 500, || unsafe {
+            manager.create_pin(image.clone(), 0, 0, &cfg).unwrap();
+            let hwnd = manager.windows.borrow()[0];
+            SendMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
+            let pin = pin_for_hwnd(hwnd).unwrap();
+            assert!(pin.state.borrow().bitmap.is_some());
+            let weak = Rc::downgrade(&pin);
+            drop(pin);
+            manager.close_all();
+            assert_eq!(manager.count(), 0);
+            let start = std::time::Instant::now();
+            while Arc::strong_count(&image) > 1 {
+                assert!(start.elapsed().as_secs() < 10, "OCR image was not released");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(weak.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "native pin double click behavior"]
+    fn native_pin_double_click_expands_thumbnail_then_closes() {
+        let mut manager = PinManager::new();
+        let image = render_text_to_pin_image("Hello").unwrap();
+        manager.create_pin(image, 0, 0, &AppConfig::default()).unwrap();
+        let hwnd = manager.windows.borrow()[0];
+        unsafe {
+            let pin = pin_for_hwnd(hwnd).unwrap();
+            pin.state.borrow_mut().toggle_collapse_state();
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(0));
+            assert_eq!(manager.count(), 1);
+            assert!(!pin.state.borrow().collapsed);
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(0));
+            assert_eq!(manager.count(), 0);
+            assert!(!IsWindow(hwnd).as_bool());
+        }
+    }
 
     #[test]
     fn transform_image_rotate_and_flip() {

@@ -84,16 +84,13 @@ impl PinManager {
         for (i, &hwnd) in self.windows.borrow().iter().rev().enumerate() {
             // Pin windows remove themselves from this UI-thread registry on WM_NCDESTROY.
             let mut rect = RECT::default();
-            let ptr = unsafe {
-                if GetWindowRect(hwnd, &mut rect).is_err() {
-                    continue;
-                }
-                GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PinWindowState>
-            };
-            if ptr.is_null() {
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
                 continue;
             }
-            let Ok(s) = unsafe { &*ptr }.try_borrow() else {
+            let Some(pin) = (unsafe { pin_for_hwnd(hwnd) }) else {
+                continue;
+            };
+            let Ok(s) = pin.state.try_borrow() else {
                 continue;
             };
             if i >= MAX_PINS || s.image.bgra.len() > remaining {
@@ -148,13 +145,11 @@ impl PinManager {
             }
             self.create_pin(image, p.x, p.y, cfg)?;
             let hwnd = *self.windows.borrow().last().ok_or("未能创建贴图窗口")?;
-            let ptr =
-                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<PinWindowState>;
-            if ptr.is_null() {
+            let Some(pin) = (unsafe { pin_for_hwnd(hwnd) }) else {
                 return Err("贴图窗口已关闭".into());
-            }
+            };
             let (w, h) = {
-                let mut s = unsafe { &*ptr }.borrow_mut();
+                let mut s = pin.state.borrow_mut();
                 s.scale = p.scale.clamp(MIN_SCALE, MAX_SCALE);
                 s.pre_collapse_scale = s.scale;
                 s.opacity = p.opacity.clamp(MIN_OPACITY, 1.);
