@@ -18,7 +18,7 @@
 
 ## 立即下载（Download）
 
-单文件绿色免安装（约 2.1 MB），无需任何第三方运行时依赖，双击即用：
+单文件绿色免安装，无需任何第三方运行时依赖，双击即可使用。
 
 - **直接下载 Windows 64位单文件版**：[AureSnap.exe (Latest)](https://github.com/sunshineBoy-code/AureSnap/releases/latest/download/AureSnap.exe)
 - **SHA-256 校验文件**：[AureSnap.exe.sha256](https://github.com/sunshineBoy-code/AureSnap/releases/latest/download/AureSnap.exe.sha256)
@@ -124,7 +124,7 @@
 
 右键托盘图标，选择「设置中心」即可修改截图、标注、贴图、滚动截图、OCR、翻译与启动选项。点击「保存并设置快捷键」可继续编辑快捷键。文字识别和翻译可分别配置，支持使用不同的 OpenAI 兼容服务。
 
-在「通用 → 界面主题」选择跟随系统（默认）、浅色或深色，保存后生效。也可在配置文件中将 `theme` 设为 `system`、`light` 或 `dark` 后重新加载。主题仅改变应用界面，取色、截图和贴图的原始像素不受影响。系统文件选择框和菜单仍由 Windows 绘制。
+在「通用 → 界面主题」选择跟随系统（默认）、浅色或深色，设置窗口会即时预览。点击「保存」将主题应用到整个程序，取消并放弃修改则保留原设置。也可在配置文件中将 `theme` 设为 `system`、`light` 或 `dark` 后重新加载。取色、截图和贴图的原始像素不受影响。系统文件选择框和菜单仍由 Windows 绘制。
 
 设置中心使用 Direct2D 绘制卡片和按钮，无法使用时回退到 GDI。拖动设置中心、截图历史或截图 AI 窗口边缘可调整大小，双击标题栏可最大化或还原。
 

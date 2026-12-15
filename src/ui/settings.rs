@@ -21,8 +21,14 @@ const DELAYS: &[(&str, &str)] = &[
 const AUTO: i32 = 10;
 const DIRECTORY: i32 = 11;
 const BROWSE: i32 = 12;
-const THEME: i32 = 53;
-const THEMES: &[(&str, &str)] = &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")];
+const LIGHT: i32 = 53;
+const DARK: i32 = 54;
+const SYSTEM: i32 = 55;
+const THEMES: [(i32, &str, &str); 3] = [
+    (LIGHT, "light", "浅色"),
+    (DARK, "dark", "深色"),
+    (SYSTEM, "system", "跟随系统"),
+];
 const FORMAT: i32 = 13;
 const QUALITY: i32 = 14;
 const DELAY: i32 = 15;
@@ -76,7 +82,7 @@ const PAGES: [&str; 8] = [
     "关于 AureSnap",
 ];
 const EDIT_PAGES: [&[i32]; 8] = [
-    &[STARTUP, UPDATES, HISTORY, RESTORE, THEME],
+    &[STARTUP, UPDATES, HISTORY, RESTORE, LIGHT, DARK, SYSTEM],
     &[HOTKEYS],
     &[
         AUTO, DIRECTORY, BROWSE, FORMAT, QUALITY, DELAY, FRAMES, INTERVAL,
@@ -117,6 +123,7 @@ const AI: isize = 8;
 const TRANSLATOR: isize = 16;
 const DIRTY: isize = 32;
 const READY: isize = 64;
+const NIGHT: isize = 128;
 const BUILTINS: &[(&str, &str)] = &[
     ("auto", "自动优选"),
     ("google", "Google 翻译"),
@@ -199,19 +206,34 @@ fn controls(add: &mut super::theme::AddControl<'_>) {
             NAV + i as i32,
             BUTTON,
             BS_OWNERDRAW,
-            [6, 50 + i as u16 * 28 + if i >= 5 { 7 } else { 0 }, 112, 24],
+            [8, 74 + i as u16 * 24, 115, 23],
             name,
         );
     }
-    for (id, y, label) in [
-        (STARTUP, 62, "开机自动启动"),
-        (UPDATES, 95, "启动时检查更新"),
-        (HISTORY, 156, "记录截图历史（最近 30 张）"),
-        (RESTORE, 190, "下次启动时恢复退出前的贴图"),
-        (AUTO, 63, "复制或贴出截图时自动保存（含长截图）"),
+    for (id, x, y, label) in [
+        (STARTUP, 139, 86, "开机自动启动"),
+        (UPDATES, 336, 86, "启动时检查更新"),
+        (HISTORY, 139, 129, "记录截图历史"),
+        (RESTORE, 336, 129, "下次启动时恢复贴图"),
     ] {
-        add(id, BUTTON, BS_OWNERDRAW, [155, y, 345, 16], label);
+        add(id, BUTTON, BS_OWNERDRAW, [x, y, 187, 35], label);
     }
+    for (index, (id, _, label)) in THEMES.iter().enumerate() {
+        add(
+            *id,
+            BUTTON,
+            BS_OWNERDRAW,
+            [145 + index as u16 * 127, 208, 118, 90],
+            label,
+        );
+    }
+    add(
+        AUTO,
+        BUTTON,
+        BS_OWNERDRAW,
+        [155, 63, 345, 16],
+        "复制或贴出截图时自动保存（含长截图）",
+    );
     add(
         HOTKEYS,
         BUTTON,
@@ -221,13 +243,7 @@ fn controls(add: &mut super::theme::AddControl<'_>) {
     );
     add(DIRECTORY, EDIT, ES_AUTOHSCROLL, [156, 87, 275, 14], "");
     add(BROWSE, BUTTON, BS_OWNERDRAW, [441, 84, 59, 20], "浏览…");
-    for (id, y) in [
-        (THEME, 278),
-        (FORMAT, 115),
-        (DELAY, 174),
-        (TARGET, 54),
-        (ENGINE, 128),
-    ] {
+    for (id, y) in [(FORMAT, 115), (DELAY, 174), (TARGET, 54), (ENGINE, 128)] {
         add(id, BUTTON, BS_OWNERDRAW, [359, y - 1, 141, 19], "");
     }
     for (id, y) in [
@@ -281,11 +297,11 @@ fn controls(add: &mut super::theme::AddControl<'_>) {
         RESET,
         BUTTON,
         BS_OWNERDRAW,
-        [142, 324, 82, 20],
+        [139, 324, 89, 21],
         "恢复本页默认",
     );
-    add(2, BUTTON, BS_OWNERDRAW, [402, 324, 52, 20], "取消");
-    add(1, BUTTON, BS_OWNERDRAW, [461, 324, 55, 20], "保存");
+    add(2, BUTTON, BS_OWNERDRAW, [383, 324, 65, 21], "取消");
+    add(1, BUTTON, BS_OWNERDRAW, [457, 324, 66, 21], "保存");
 }
 
 pub(super) fn set(hwnd: HWND, id: i32, value: impl ToString) {
@@ -378,9 +394,15 @@ fn populate_page(hwnd: HWND, c: &AppConfig, startup: bool, page: Option<usize>) 
     } else {
         &c.default_save_format
     };
+    if include(SYSTEM) {
+        let id = THEMES
+            .iter()
+            .find(|(_, key, _)| c.theme.eq_ignore_ascii_case(key))
+            .map_or(SYSTEM, |t| t.0);
+        choose_theme(hwnd, id);
+    }
     for (id, values, current) in [
         (DELAY, DELAYS, delay.as_str()),
-        (THEME, THEMES, c.theme.as_str()),
         (FORMAT, FORMATS, format),
         (ENGINE, BUILTINS, c.translate_engine.as_str()),
         (TARGET, TARGET_LANGUAGES, c.translate_target_lang.as_str()),
@@ -391,6 +413,34 @@ fn populate_page(hwnd: HWND, c: &AppConfig, startup: bool, page: Option<usize>) 
                 .position(|(key, _)| key.eq_ignore_ascii_case(current));
             let index = index.unwrap_or(if id == TARGET { values.len() } else { 0 });
             select(hwnd, id, index, values.get(index).map_or(current, |v| v.1));
+        }
+    }
+}
+
+fn choose_theme(hwnd: HWND, selected: i32) {
+    for (id, _, _) in THEMES {
+        set_checked(hwnd, id, id == selected);
+    }
+    preview_theme(hwnd);
+}
+
+// Keep previews local to this dialog. The controller applies a saved theme on reload.
+fn preview_theme(hwnd: HWND) {
+    let night = checked(hwnd, DARK) || (checked(hwnd, SYSTEM) && super::theme::system_dark());
+    let flags = state(hwnd);
+    let previous = if flags & READY == 0 {
+        super::theme::dark()
+    } else {
+        flags & NIGHT != 0
+    };
+    unsafe {
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_USERDATA,
+            (flags & !NIGHT) | if night { NIGHT } else { 0 },
+        );
+        if night != previous {
+            super::theme::apply_mode(hwnd, night);
         }
     }
 }
@@ -418,7 +468,6 @@ fn selected(hwnd: HWND, id: i32, options: &[(&str, &str)]) -> String {
 
 unsafe fn pick(hwnd: HWND, id: i32) {
     let options = match id {
-        THEME => THEMES,
         FORMAT => FORMATS,
         DELAY => DELAYS,
         ENGINE => BUILTINS,
@@ -525,7 +574,11 @@ fn read_form(hwnd: HWND, mut c: AppConfig) -> Result<AppConfig, String> {
                 })?
         };
     }
-    c.theme = selected(hwnd, THEME, THEMES);
+    c.theme = THEMES
+        .iter()
+        .find(|(id, _, _)| checked(hwnd, *id))
+        .map_or("system", |t| t.1)
+        .to_owned();
     c.capture_history = checked(hwnd, HISTORY);
     c.restore_pins = checked(hwnd, RESTORE);
     c.auto_save = checked(hwnd, AUTO);
@@ -684,9 +737,12 @@ impl Snapshot {
     fn read(hwnd: HWND) -> Self {
         let mut fields = Vec::new();
         controls(&mut |id, class, _, _, _| {
-            if class == 0x81 || matches!(id, THEME | DELAY | ENGINE | TARGET | FORMAT) {
+            if class == 0x81 || matches!(id, DELAY | ENGINE | TARGET | FORMAT) {
                 fields.push(text(hwnd, id));
-            } else if matches!(id, STARTUP | UPDATES | HISTORY | RESTORE | AUTO) {
+            } else if matches!(
+                id,
+                STARTUP | UPDATES | HISTORY | RESTORE | AUTO | LIGHT | DARK | SYSTEM
+            ) {
                 fields.push(checked(hwnd, id).to_string());
             }
         });
@@ -699,6 +755,8 @@ impl Snapshot {
 struct Initial {
     form: Snapshot,
     hotkeys: Vec<String>,
+    capture_history: bool,
+    restore_pins: bool,
 }
 thread_local! {
     static INITIAL: std::cell::RefCell<std::collections::HashMap<usize,Initial>> = std::cell::RefCell::default();
@@ -738,19 +796,39 @@ unsafe fn cancel(hwnd: HWND) {
 }
 
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if matches!(msg, WM_SETTINGCHANGE | super::theme::CHANGED) && state(hwnd) & READY != 0 {
+        preview_theme(hwnd);
+        return 1;
+    }
     if let Some(result) = super::theme::dialog(hwnd, msg, wp, lp, SIZE, controls) {
         return result;
     }
     match msg {
         WM_INITDIALOG => {
             let cfg = &*(lp.0 as *const AppConfig);
+            // Dialog units depend on the system font. Trim excess height to the
+            // artwork's 3:2 layout, keeping the native frame and resize limits.
+            let client = super::theme::bounds(hwnd);
+            let excess = client.bottom - client.right * 2 / 3;
+            let mut window = windows::Win32::Foundation::RECT::default();
+            if excess > 0 && GetWindowRect(hwnd, &mut window).is_ok() {
+                window.top += excess / 2;
+                window.bottom -= excess - excess / 2;
+                super::theme::fit(hwnd, window);
+            }
             populate(hwnd, cfg, tray::is_autostart_enabled());
             let form = Snapshot::read(hwnd);
             let hotkeys = super::hotkey_window::extract_form_values(cfg).to_vec();
             INITIAL.with(|cache| {
-                cache
-                    .borrow_mut()
-                    .insert(hwnd.0 as usize, Initial { form, hotkeys })
+                cache.borrow_mut().insert(
+                    hwnd.0 as usize,
+                    Initial {
+                        form,
+                        hotkeys,
+                        capture_history: cfg.capture_history,
+                        restore_pins: cfg.restore_pins,
+                    },
+                )
             });
             show_page(hwnd, state(hwnd));
         }
@@ -758,6 +836,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_TIMER if wp.0 == probe::TIMER => probe::poll(hwnd),
         WM_DESTROY => {
             INITIAL.with(|cache| cache.borrow_mut().remove(&(hwnd.0 as usize)));
+            paint::release_art();
             probe::clear(hwnd);
             return 0;
         }
@@ -765,7 +844,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_ERASEBKGND => return 1,
         WM_DRAWITEM => return paint::button(hwnd, lp),
         WM_CTLCOLORBTN | WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
-            return paint::control(wp, msg == WM_CTLCOLOREDIT);
+            return paint::control(hwnd, wp, msg == WM_CTLCOLOREDIT);
         }
         WM_COMMAND => {
             let id = (wp.0 & 0xffff) as i32;
@@ -812,10 +891,17 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                     show_page(hwnd, state(hwnd));
                     dirty(hwnd);
                 }
-                THEME | FORMAT | DELAY | ENGINE | TARGET => pick(hwnd, id),
+                LIGHT | DARK | SYSTEM => {
+                    choose_theme(hwnd, id);
+                    dirty(hwnd);
+                }
+                FORMAT | DELAY | ENGINE | TARGET => pick(hwnd, id),
                 AUTO | UPDATES | STARTUP | HISTORY | RESTORE => {
                     set_checked(hwnd, id, !checked(hwnd, id));
                     dirty(hwnd);
+                    if matches!(id, HISTORY | RESTORE) {
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+                    }
                 }
                 _ if (wp.0 >> 16) as u32 == EN_CHANGE => dirty(hwnd),
                 BROWSE => {
@@ -917,7 +1003,8 @@ mod tests {
                 HWND::default(),
                 Some(dialog),
                 LPARAM(&cfg as *const AppConfig as isize),
-            ).unwrap();
+            )
+            .unwrap();
             SendMessageW(hwnd, WM_PAINT, WPARAM(0), LPARAM(0));
             DestroyWindow(hwnd).unwrap();
             INITIAL.with(|cache| assert!(!cache.borrow().contains_key(&(hwnd.0 as usize))));
@@ -945,13 +1032,21 @@ mod tests {
             .unwrap()
         };
         assert_eq!(read_form(hwnd, cfg.clone()).unwrap(), cfg);
-        assert_eq!(text(hwnd, THEME), "跟随系统");
-        select(hwnd, THEME, 2, "深色");
-        dirty(hwnd);
+        assert!(checked(hwnd, SYSTEM));
+        let choose = |id: i32| unsafe {
+            SendMessageW(hwnd, WM_COMMAND, WPARAM(id as usize), LPARAM(0));
+        };
+        let saved_theme = super::super::theme::dark();
+        choose(DARK);
+        assert_ne!(state(hwnd) & NIGHT, 0);
         assert_ne!(state(hwnd) & DIRTY, 0);
         assert_eq!(read_form(hwnd, cfg.clone()).unwrap().theme, "dark");
-        select(hwnd, THEME, 0, "跟随系统");
-        dirty(hwnd);
+        choose(LIGHT);
+        assert_eq!(state(hwnd) & NIGHT, 0);
+        assert_eq!(read_form(hwnd, cfg.clone()).unwrap().theme, "light");
+        choose(SYSTEM);
+        assert_eq!(state(hwnd) & NIGHT != 0, super::super::theme::system_dark());
+        assert_eq!(super::super::theme::dark(), saved_theme);
         assert_eq!(state(hwnd) & DIRTY, 0);
         unsafe {
             use windows::Win32::Foundation::RECT;
@@ -969,9 +1064,9 @@ mod tests {
                 .unwrap();
                 let client = super::super::theme::bounds(hwnd);
                 let mut r = RECT::default();
-                GetWindowRect(GetDlgItem(hwnd, THEME).unwrap(), &mut r).unwrap();
+                GetWindowRect(GetDlgItem(hwnd, SYSTEM).unwrap(), &mut r).unwrap();
                 sizes.push(r.right - r.left);
-                assert!((r.right - r.left - client.right * 141 / 534).abs() <= 1);
+                assert!((r.right - r.left - client.right * 118 / 534).abs() <= 1);
             }
             assert!(sizes[1] > sizes[0]);
             assert_eq!(sizes[0], sizes[2]);

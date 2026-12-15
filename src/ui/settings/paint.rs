@@ -1,14 +1,15 @@
 //! Direct2D surfaces with native text, icons and GDI fallback.
 use super::*;
+use crate::types::CapturedImage;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 
 use crate::ui::theme::{
-    self, color, ACCENT, BG, FIELD, GOLD, INK, LINE, LINK, MUTED, PRESSED, SELECTED, SELECTED_EDGE,
-    SHADOW, SIDE, SURFACE, TRACK, WARN,
+    self, ACCENT, BG, FIELD, GOLD, INK, LINE, LINK, MUTED, ON_PRIMARY, PRESSED, PRIMARY, RIM,
+    SELECTED, SELECTED_EDGE, SHADOW, SIDE, SURFACE, TRACK, WARN,
 };
 use std::cell::RefCell;
 use windows::Win32::Graphics::{
@@ -22,7 +23,12 @@ struct Layer {
     brush: ID2D1SolidColorBrush,
 }
 thread_local! {
-    static LAYER:RefCell<Option<Layer>>=const{RefCell::new(None)};
+    static LAYER: RefCell<Option<Layer>> = const { RefCell::new(None) };
+    static ART: RefCell<Option<CapturedImage>> = const { RefCell::new(None) };
+}
+
+pub(super) fn release_art() {
+    ART.with_borrow_mut(|image| *image = None);
 }
 impl Layer {
     unsafe fn new() -> Option<Self> {
@@ -43,8 +49,7 @@ impl Layer {
             .ok()?;
         Some(Self { target, brush })
     }
-    unsafe fn tint(&self, value: u32) {
-        let v = theme::rgb(value);
+    unsafe fn tint(&self, v: u32) {
         self.brush.SetColor(&D2D1_COLOR_F {
             r: (v >> 16) as f32 / 255.,
             g: ((v >> 8) & 255) as f32 / 255.,
@@ -83,9 +88,15 @@ impl Layer {
 unsafe fn paint(hwnd: HWND, dc: HDC, area: RECT, settings: bool, draw: impl Fn(&Canvas)) {
     let client = theme::bounds(hwnd);
     let dpi = GetDpiForWindow(hwnd).max(96);
+    let night = if settings {
+        state(hwnd) & NIGHT != 0
+    } else {
+        theme::dark()
+    };
     let dpi = if settings {
-        dpi.min((client.right * 96 / 850).max(80) as u32)
-            .min((client.bottom * 96 / 640).max(80) as u32)
+        // Scale the typography with the client area as well as the monitor.
+        let fit = (client.right * 96 / 944).min(client.bottom * 96 / 626);
+        (fit.max(80) as u32).min(dpi * 3 / 2)
     } else {
         dpi
     };
@@ -105,6 +116,7 @@ unsafe fn paint(hwnd: HWND, dc: HDC, area: RECT, settings: bool, draw: impl Fn(&
                 dc,
                 client,
                 dpi,
+                night,
                 layer: Some(layer),
                 foreground: false,
             });
@@ -119,14 +131,20 @@ unsafe fn paint(hwnd: HWND, dc: HDC, area: RECT, settings: bool, draw: impl Fn(&
         dc,
         client,
         dpi,
+        night,
         layer: None,
         foreground: complete,
     });
 }
-pub(super) unsafe fn control(wp: WPARAM, edit: bool) -> isize {
+fn color(value: u32, night: bool) -> COLORREF {
+    COLORREF(theme::resolve(value, night).swap_bytes() >> 8)
+}
+
+pub(super) unsafe fn control(hwnd: HWND, wp: WPARAM, edit: bool) -> isize {
     let dc = HDC(wp.0 as _);
-    let bg = color(if edit { FIELD } else { SURFACE });
-    SetTextColor(dc, color(INK));
+    let night = state(hwnd) & NIGHT != 0;
+    let bg = color(if edit { FIELD } else { SURFACE }, night);
+    SetTextColor(dc, color(INK, night));
     SetBkColor(dc, bg);
     SetDCBrushColor(dc, bg);
     GetStockObject(DC_BRUSH).0 as isize
@@ -136,6 +154,7 @@ struct Canvas<'a> {
     dc: HDC,
     client: RECT,
     dpi: u32,
+    night: bool,
     layer: Option<&'a Layer>,
     foreground: bool,
 }
@@ -143,15 +162,28 @@ impl Canvas<'_> {
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         theme::scale(self.client, SIZE, x, y, w, h)
     }
+    fn square(&self, x: i32, y: i32, size: i32) -> RECT {
+        let r = self.rect(x, y, size, size);
+        let side = (r.right - r.left).min(r.bottom - r.top);
+        let left = (r.right + r.left - side) / 2;
+        let top = (r.bottom + r.top - side) / 2;
+        RECT {
+            left,
+            top,
+            right: left + side,
+            bottom: top + side,
+        }
+    }
     fn fill(&self, r: RECT, bg: u32) {
         if self.foreground {
             return;
         }
         unsafe {
             if let Some(layer) = self.layer {
+                let bg = theme::resolve(bg, self.night);
                 return layer.shape(r, bg, bg, 0);
             }
-            SetDCBrushColor(self.dc, color(bg));
+            SetDCBrushColor(self.dc, color(bg, self.night));
             FillRect(self.dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
         }
     }
@@ -162,12 +194,17 @@ impl Canvas<'_> {
             }
             let d = radius * self.dpi as i32 / 64;
             if let Some(layer) = self.layer {
-                return layer.shape(r, bg, edge, d);
+                return layer.shape(
+                    r,
+                    theme::resolve(bg, self.night),
+                    theme::resolve(edge, self.night),
+                    d,
+                );
             }
             let brush = SelectObject(self.dc, GetStockObject(DC_BRUSH));
             let pen = SelectObject(self.dc, GetStockObject(DC_PEN));
-            SetDCBrushColor(self.dc, color(bg));
-            SetDCPenColor(self.dc, color(edge));
+            SetDCBrushColor(self.dc, color(bg, self.night));
+            SetDCPenColor(self.dc, color(edge, self.night));
             let _ = RoundRect(self.dc, r.left, r.top, r.right, r.bottom, d, d);
             SelectObject(self.dc, brush);
             SelectObject(self.dc, pen);
@@ -178,14 +215,33 @@ impl Canvas<'_> {
             return;
         }
         unsafe {
-            let font = super::super::hotkey_window::create_ui_font(
-                self.dpi,
-                size,
-                if size >= 17 { 600 } else { 400 },
+            let heading = size >= 20;
+            let face = if label == "AureSnap" {
+                w!("Georgia")
+            } else if heading {
+                w!("SimSun")
+            } else {
+                w!("Microsoft YaHei UI")
+            };
+            let font = CreateFontW(
+                -((size * self.dpi as i32 + 48) / 96),
+                0,
+                0,
+                0,
+                if heading { 700 } else { 400 },
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.0 as _,
+                OUT_DEFAULT_PRECIS.0 as _,
+                CLIP_DEFAULT_PRECIS.0 as _,
+                CLEARTYPE_QUALITY.0 as _,
+                0,
+                face,
             );
             let old = SelectObject(self.dc, HGDIOBJ(font.0));
             let _ = SetBkMode(self.dc, TRANSPARENT);
-            SetTextColor(self.dc, color(ink));
+            SetTextColor(self.dc, color(ink, self.night));
             let mut s: Vec<u16> = label.encode_utf16().collect();
             DrawTextW(
                 self.dc,
@@ -224,7 +280,7 @@ impl Canvas<'_> {
             );
             let old = SelectObject(self.dc, HGDIOBJ(font.0));
             let _ = SetBkMode(self.dc, TRANSPARENT);
-            SetTextColor(self.dc, color(ink));
+            SetTextColor(self.dc, color(ink, self.night));
             DrawTextW(
                 self.dc,
                 &mut [code],
@@ -254,34 +310,151 @@ impl Canvas<'_> {
             self.edit(363, y, 133);
         }
     }
-    fn icon(&self, rect: RECT) {
+    // The two full-width headers are stacked above two side-by-side pine trees.
+    // Keep the bitmap on the native pass so D2D never covers it on EndDraw.
+    fn landscape(&self, r: RECT, sidebar: bool) {
         if self.layer.is_some() {
             return;
         }
+        ART.with_borrow_mut(|slot| {
+            let image = slot.get_or_insert_with(|| {
+                CapturedImage::decode_png(include_bytes!("../../../assets/settings-landscapes.png"))
+                    .expect("embedded settings artwork")
+            });
+            let w = image.width as i32;
+            let h = image.height as i32;
+            let (x, y, sw, sh) = if sidebar {
+                (i32::from(self.night) * w / 2, h / 2, w / 2, h / 2)
+            } else {
+                // Compact pages use a lower strip of the mountains instead of
+                // squeezing the whole banner into half the height.
+                let height = (w * (r.bottom - r.top) / (r.right - r.left).max(1)).clamp(1, h / 4);
+                let top = i32::from(self.night) * h / 4 + (h / 4 - height) * 2 / 3;
+                (0, top, w, height)
+            };
+            // Point at the first top-down scanline of this strip, preserving its stride.
+            let pixels = &image.bgra[(y * w * 4) as usize..];
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -sh,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            unsafe {
+                let saved = SaveDC(self.dc);
+                SetStretchBltMode(self.dc, HALFTONE);
+                let _ = SetBrushOrgEx(self.dc, 0, 0, None);
+                StretchDIBits(
+                    self.dc,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    x,
+                    0,
+                    sw,
+                    sh,
+                    Some(pixels.as_ptr().cast()),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                let _ = RestoreDC(self.dc, saved);
+            }
+        });
+    }
+    fn rule(&self, y: i32, ornament: bool) {
+        let mut line = self.rect(139, y, 384, 1);
+        line.bottom = line.top + (self.dpi as i32 / 96).max(1);
+        if ornament {
+            let mid = (line.left + line.right) / 2;
+            let gap = self.rect(0, 0, 5, 0).right;
+            self.fill(
+                RECT {
+                    right: mid - gap,
+                    ..line
+                },
+                RIM,
+            );
+            self.fill(
+                RECT {
+                    left: mid + gap,
+                    ..line
+                },
+                RIM,
+            );
+            self.text(self.rect(324, y - 6, 14, 12), "◇", 14, RIM, true);
+        } else {
+            self.fill(line, RIM);
+        }
+    }
+    fn icon(&self, rect: RECT, background: u32) {
+        if self.layer.is_some() {
+            return;
+        }
+        // The next ICO frame below 256 is only 64 px. Composite the largest
+        // frame onto the actual panel color before downsampling the portrait.
+        const SIZE_PX: i32 = 256;
         unsafe {
             let module =
                 windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
-            let size = (rect.right - rect.left).min(rect.bottom - rect.top);
-            if let Ok(i) = LoadImageW(
+            let Ok(icon) = LoadImageW(
                 module,
                 PCWSTR(tray::EMBEDDED_APP_ICON_ID as _),
                 IMAGE_ICON,
-                size,
-                size,
+                SIZE_PX,
+                SIZE_PX,
                 LR_SHARED,
-            ) {
-                let _ = DrawIconEx(
-                    self.dc,
-                    rect.left,
-                    rect.top,
-                    HICON(i.0),
-                    size,
-                    size,
-                    0,
-                    None,
-                    DI_NORMAL,
-                );
-            }
+            ) else {
+                return;
+            };
+            let source = CreateCompatibleDC(self.dc);
+            let bitmap = CreateCompatibleBitmap(self.dc, SIZE_PX, SIZE_PX);
+            let previous = SelectObject(source, bitmap);
+            let bounds = RECT {
+                left: 0,
+                top: 0,
+                right: SIZE_PX,
+                bottom: SIZE_PX,
+            };
+            SetDCBrushColor(source, color(background, self.night));
+            FillRect(source, &bounds, HBRUSH(GetStockObject(DC_BRUSH).0));
+            let _ = DrawIconEx(
+                source,
+                0,
+                0,
+                HICON(icon.0),
+                SIZE_PX,
+                SIZE_PX,
+                0,
+                None,
+                DI_NORMAL,
+            );
+            let saved = SaveDC(self.dc);
+            SetStretchBltMode(self.dc, HALFTONE);
+            let _ = SetBrushOrgEx(self.dc, 0, 0, None);
+            let _ = StretchBlt(
+                self.dc,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                source,
+                0,
+                0,
+                SIZE_PX,
+                SIZE_PX,
+                SRCCOPY,
+            );
+            let _ = RestoreDC(self.dc, saved);
+            SelectObject(source, previous);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(source);
         }
     }
 }
@@ -300,46 +473,55 @@ unsafe fn background(hwnd: HWND, dc: HDC) {
 fn draw_page(hwnd: HWND, c: &Canvas) {
     let flags = state(hwnd);
     let page = (flags & PAGE_MASK) as usize;
-    c.fill(c.rect(0, 0, 534, 354), BG);
-    c.fill(c.rect(0, 0, 124, 354), SIDE);
-    c.icon(c.rect(8, 6, 30, 30));
-    c.text(c.rect(41, 9, 80, 16), "AureSnap", 19, GOLD, false);
-    c.text(c.rect(41, 24, 80, 12), "设置中心", 13, 0xb6c9c6, false);
-    for y in [42, 312] {
-        c.fill(c.rect(13, y, 98, 1), 0x394854);
+    c.fill(c.client, BG);
+    c.fill(c.rect(0, 0, 130, 354), SIDE);
+    let heading = if c.night { GOLD } else { INK };
+    c.icon(c.square(9, 10, 55), SIDE);
+    c.text(c.rect(67, 22, 62, 20), "AureSnap", 20, heading, false);
+    c.text(c.rect(68, 42, 60, 14), "设置中心", 15, INK, false);
+    c.landscape(c.rect(0, 269, 130, 85), true);
+
+    let header = if page == 0 { 71 } else { 37 };
+    c.landscape(c.rect(130, 0, 404, header), false);
+    c.rule(header, true);
+    let h = if page == 0 { 28 } else { 19 };
+    let top = (header - h) / 2;
+    if c.layer.is_none() {
+        unsafe {
+            SetDCBrushColor(c.dc, color(RIM, c.night));
+            FillRect(
+                c.dc,
+                &c.rect(144, top, 1, h),
+                HBRUSH(GetStockObject(DC_BRUSH).0),
+            );
+        }
     }
     c.text(
-        c.rect(14, 322, 96, 16),
-        concat!("版本   ", env!("CARGO_PKG_VERSION")),
-        13,
-        0xb6c9c6,
+        c.rect(157, top - 2, 220, h + 4),
+        PAGES[page],
+        if page == 0 { 36 } else { 25 },
+        heading,
         false,
     );
-    let subtitle = [
-        "管理启动、更新与本地记录",
-        "查看和修改全局及选区快捷键",
-        "设置保存位置、图片格式和滚动截图参数",
-        "设置画笔、文字和马赛克的默认样式",
-        "调整每次缩放和改变透明度的幅度",
-        "选择本地识别或支持图片输入的 AI 服务",
-        "选择目标语言，配置联网翻译或自定义模型",
-        "查看应用版本和开源许可",
-    ][page];
-    c.text(c.rect(143, 5, 365, 19), PAGES[page], 24, INK, false);
-    c.text(c.rect(144, 24, 365, 14), subtitle, 13, MUTED, false);
     match page {
         0 => {
-            c.card(268, 37);
-            c.label(278, "界面主题");
-            c.card(43, 83);
-            c.fill(c.rect(155, 86, 344, 1), LINE);
-            c.card(137, 85);
-            c.fill(c.rect(155, 179, 344, 1), LINE);
-            c.note(
-                230,
-                "本地记录按 Windows 用户加密保存。关闭对应开关并保存会清除记录。",
-            );
-            c.note(248, "托盘菜单可查看、复制、贴出、另存或清空截图历史。");
+            c.fill(c.rect(142, 181, 1, 15), RIM);
+            c.text(c.rect(150, 178, 80, 21), "界面主题", 23, heading, false);
+            let clearing = INITIAL.with_borrow(|cache| {
+                cache.get(&(hwnd.0 as usize)).is_some_and(|initial| {
+                    (initial.capture_history && !checked(hwnd, HISTORY))
+                        || (initial.restore_pins && !checked(hwnd, RESTORE))
+                })
+            });
+            if clearing {
+                c.text(
+                    c.rect(235, 179, 285, 19),
+                    "保存后将清除已关闭选项的本地记录",
+                    13,
+                    WARN,
+                    false,
+                );
+            }
         }
         1 => {
             c.card(43, 231);
@@ -475,7 +657,7 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
         }
         _ => {
             c.card(43, 126);
-            c.icon(c.rect(155, 55, 44, 44));
+            c.icon(c.square(155, 55, 44), SURFACE);
             c.text(c.rect(205, 64, 270, 19), "AureSnap", 20, INK, false);
             c.text(
                 c.rect(205, 85, 257, 16),
@@ -488,12 +670,11 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
             c.note(139, "MIT License   ·   AureSnap contributors");
         }
     }
-    c.fill(c.rect(124, 313, 410, 41), SURFACE);
-    c.fill(c.rect(124, 313, 410, 1), LINE);
+    c.rule(316, false);
     if flags & DIRTY != 0 {
         c.rounded(c.rect(231, 332, 4, 3), 0xe58b23, 0xe58b23, 4);
         c.text(
-            c.rect(238, 324, 164, 20),
+            c.rect(238, 324, 140, 20),
             "有未保存的修改",
             13,
             MUTED,
@@ -510,6 +691,97 @@ pub(super) unsafe fn button(hwnd: HWND, lp: LPARAM) -> isize {
     focus(dis);
     1
 }
+// Paint the miniature as one native pass so the system preview can clip both
+// palettes along a diagonal, including the landscape, text bars and toggles.
+fn miniature(c: &Canvas, id: i32) {
+    if c.layer.is_some() {
+        return;
+    }
+    let r = c.rect(8, 9, 102, 58);
+    let draw = |night| {
+        let mini = Canvas {
+            night,
+            foreground: false,
+            ..*c
+        };
+        mini.fill(r, BG);
+        mini.fill(mini.rect(8, 9, 26, 58), SIDE);
+        mini.landscape(mini.rect(34, 9, 76, 22), false);
+        let muted = if night { 0x435860 } else { 0xcfc6ba };
+        for (i, width) in [19, 14, 16, 12].into_iter().enumerate() {
+            let selected = i == 0;
+            let tint = if selected { PRIMARY } else { muted };
+            mini.rounded(
+                mini.rect(12, 25 + 8 * i as i32, width, if selected { 4 } else { 3 }),
+                tint,
+                tint,
+                2,
+            );
+        }
+        for y in [35, 47] {
+            mini.rounded(mini.rect(37, y, 70, 10), SURFACE, LINE, 3);
+            mini.rounded(mini.rect(41, y + 4, 24, 2), muted, muted, 2);
+            let bar = mini.rect(94, y + 2, 10, 6);
+            mini.rounded(bar, PRIMARY, PRIMARY, 8);
+            let padding = ((bar.bottom - bar.top) / 6).max(1);
+            let dot = RECT {
+                left: bar.right - (bar.bottom - bar.top) + padding,
+                top: bar.top + padding,
+                right: bar.right - padding,
+                bottom: bar.bottom - padding,
+            };
+            mini.rounded(dot, ON_PRIMARY, ON_PRIMARY, 8);
+        }
+    };
+    unsafe {
+        let saved = SaveDC(c.dc);
+        let radius = c.rect(0, 0, 5, 0).right;
+        let frame = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
+        ExtSelectClipRgn(c.dc, frame, RGN_AND);
+        let _ = DeleteObject(frame);
+        draw(id == DARK);
+        if id == SYSTEM {
+            let points = [(67, 9), (110, 9), (110, 67), (49, 67)].map(|(x, y)| {
+                let pt = c.rect(x, y, 0, 0);
+                windows::Win32::Foundation::POINT {
+                    x: pt.left,
+                    y: pt.top,
+                }
+            });
+            let half = CreatePolygonRgn(&points, WINDING);
+            ExtSelectClipRgn(c.dc, half, RGN_AND);
+            let _ = DeleteObject(half);
+            draw(true);
+        }
+        let _ = RestoreDC(c.dc, saved);
+    }
+}
+
+fn appearance(c: &Canvas, r: RECT, id: i32, selected: bool, pressed: bool, label: &str) {
+    c.fill(r, BG);
+    let edge = if selected || pressed { PRIMARY } else { LINE };
+    let paper = if pressed { SELECTED } else { BG };
+    c.rounded(r, paper, edge, 8);
+    if selected {
+        let mut inner = r;
+        unsafe {
+            let _ = InflateRect(&mut inner, -1, -1);
+        }
+        c.rounded(inner, paper, edge, 7);
+    }
+    c.rounded(c.rect(7, 8, 104, 60), LINE, LINE, 6);
+    miniature(c, id);
+    let x = if id == SYSTEM { 31 } else { 40 };
+    let mark = c.square(x, 73, 10);
+    if selected {
+        c.rounded(mark, PRIMARY, PRIMARY, 18);
+        c.symbol(mark, 0xe73e, 11, ON_PRIMARY);
+    } else {
+        c.rounded(mark, paper, INK, 18);
+    }
+    c.text(c.rect(x + 15, 69, 68, 18), label, 16, INK, false);
+}
+
 fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
     let id = dis.CtlID as i32;
     let r = dis.rcItem;
@@ -525,13 +797,21 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
         _ => false,
     };
     let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    if matches!(id, LIGHT | DARK | SYSTEM) {
+        appearance(c, r, id, checked(hwnd, id), pressed, &text(hwnd, id));
+        return;
+    }
     let footer = matches!(id, 1 | 2 | RESET);
     let bg = if pressed {
         PRESSED
+    } else if id == 1 {
+        PRIMARY
     } else if active {
         ACCENT
     } else if nav {
         SIDE
+    } else if footer {
+        BG
     } else if chosen {
         SELECTED
     } else if segment {
@@ -539,11 +819,13 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
     } else {
         SURFACE
     };
-    let ink = if active || pressed {
+    let ink = if id == 1 && !pressed {
+        ON_PRIMARY
+    } else if active || pressed {
         WHITE
     } else if nav {
-        0xe0ebe6
-    } else if chosen || id == RESET {
+        INK
+    } else if chosen {
         LINK
     } else if matches!(id, OCR_CLEAR | TRANS_CLEAR) {
         WARN
@@ -552,9 +834,20 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
     } else {
         INK
     };
-    c.fill(r, if nav { SIDE } else { SURFACE });
+    c.fill(
+        r,
+        if nav {
+            SIDE
+        } else if footer {
+            BG
+        } else {
+            SURFACE
+        },
+    );
     let edge = if nav || active || pressed || id == RESET {
         bg
+    } else if id == 2 {
+        INK
     } else if chosen {
         SELECTED_EDGE
     } else {
@@ -562,22 +855,45 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
     };
     let toggle = matches!(id, STARTUP | UPDATES | AUTO | HISTORY | RESTORE);
     if !toggle {
-        c.rounded(r, bg, edge, 11);
+        c.rounded(r, bg, edge, if nav || footer { 8 } else { 11 });
     }
     if toggle {
         let on = checked(hwnd, id);
-        c.text(c.rect(0, 0, 310, 16), &text(hwnd, id), 15, INK, false);
+        if id == AUTO {
+            c.text(c.rect(0, 0, 310, 16), &text(hwnd, id), 15, INK, false);
+        } else {
+            c.fill(r, BG);
+            c.rounded(r, if pressed { SELECTED } else { SURFACE }, LINE, 8);
+            let glyph = match id {
+                STARTUP => 0xe7e8,
+                UPDATES => 0xe895,
+                HISTORY => 0xe81c,
+                _ => 0xe718,
+            };
+            c.symbol(
+                c.rect(9, 0, 20, 35),
+                glyph,
+                23,
+                if c.night { PRIMARY } else { INK },
+            );
+            c.text(c.rect(36, 0, 109, 35), &text(hwnd, id), 16, INK, false);
+        }
         let track = if pressed {
             MUTED
         } else if on {
-            ACCENT
+            PRIMARY
         } else {
             TRACK
         };
-        let h = (12 * c.client.bottom / 354)
+        let h = (13 * c.client.bottom / 354)
             .min(24 * c.dpi as i32 / 96)
-            .min(r.right / 24);
-        let right = r.right - 2;
+            .min(r.right / 12);
+        let right = r.right
+            - if id == AUTO {
+                2
+            } else {
+                c.rect(0, 0, 10, 0).right
+            };
         let top = (r.bottom - h) / 2;
         let bar = RECT {
             left: right - 2 * h,
@@ -595,8 +911,8 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
                 right: x + h - gap,
                 bottom: top + h - gap,
             },
-            WHITE,
-            WHITE,
+            if on && !pressed { ON_PRIMARY } else { WHITE },
+            if on && !pressed { ON_PRIMARY } else { WHITE },
             18,
         );
     } else if nav {
@@ -605,13 +921,22 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
             0xe713, 0xe765, 0xe722, 0xe70f, 0xe718, 0xe8d2, 0xe8c1, 0xe946,
         ][i];
         c.symbol(
-            c.rect(6, 0, 18, 24),
+            c.rect(8, 0, 18, 23),
             glyph,
-            18,
-            if active || pressed { GOLD } else { 0x99c7c0 },
+            21,
+            if active || pressed {
+                0xffe2a5
+            } else if c.night {
+                PRIMARY
+            } else {
+                INK
+            },
         );
-        c.text(c.rect(30, 0, 81, 24), PAGES[i], 15, ink, false);
-    } else if matches!(id, THEME | FORMAT | TARGET | DELAY | ENGINE) {
+        c.text(c.rect(33, 0, 81, 23), PAGES[i], 16, ink, false);
+    } else if id == RESET {
+        c.symbol(c.rect(1, 0, 15, 21), 0xe7a7, 17, ink);
+        c.text(c.rect(20, 0, 69, 21), &text(hwnd, id), 15, ink, false);
+    } else if matches!(id, FORMAT | TARGET | DELAY | ENGINE) {
         c.text(c.rect(8, 0, 109, 19), &text(hwnd, id), 14, ink, false);
         c.symbol(
             c.rect(121, 0, 15, 19),
@@ -620,7 +945,7 @@ fn draw_button(hwnd: HWND, dis: &DRAWITEMSTRUCT, c: &Canvas) {
             if pressed { WHITE } else { MUTED },
         );
     } else {
-        c.text(r, &text(hwnd, id), if footer { 15 } else { 14 }, ink, true);
+        c.text(r, &text(hwnd, id), if footer { 17 } else { 14 }, ink, true);
     }
 }
 
@@ -634,13 +959,22 @@ pub(crate) unsafe fn action(hwnd: HWND, lp: LPARAM, primary: i32) -> isize {
     } else if dis.itemState.0 & ODS_SELECTED.0 != 0 {
         (PRESSED, WHITE)
     } else if id == primary {
-        (ACCENT, WHITE)
+        (PRIMARY, ON_PRIMARY)
     } else {
         (SURFACE, INK)
     };
     paint(hwnd, dis.hDC, dis.rcItem, false, |c| {
         c.fill(dis.rcItem, BG);
-        c.rounded(dis.rcItem, bg, if ink == WHITE { bg } else { LINE }, 10);
+        c.rounded(
+            dis.rcItem,
+            bg,
+            if ink == WHITE || ink == ON_PRIMARY {
+                bg
+            } else {
+                LINE
+            },
+            10,
+        );
         c.text(dis.rcItem, &label, 14, ink, true);
     });
     focus(dis);
@@ -687,11 +1021,132 @@ fn direct2d_paints_native_surface() {
             10,
         );
         layer.target.EndDraw(None, None).unwrap();
-        assert_eq!(GetPixel(dc, 1, 1), color(BG));
-        assert_eq!(GetPixel(dc, 40, 25), color(ACCENT));
+        assert_eq!(GetPixel(dc, 1, 1), color(BG, false));
+        assert_eq!(GetPixel(dc, 40, 25), color(ACCENT, false));
         SelectObject(dc, old);
         let _ = DeleteObject(bitmap);
         let _ = DeleteDC(dc);
         ReleaseDC(None, screen);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn portrait_preview() {
+    unsafe {
+        let data = template();
+        let cfg = AppConfig {
+            theme: "light".into(),
+            capture_history: true,
+            ..Default::default()
+        };
+        let hwnd = CreateDialogIndirectParamW(
+            windows::Win32::Foundation::HINSTANCE::default(),
+            data.as_ptr().cast(),
+            HWND::default(),
+            Some(dialog),
+            LPARAM(&cfg as *const AppConfig as isize),
+        )
+        .unwrap();
+        // Preview only: no writes to startup settings or the user's configuration.
+        set_checked(hwnd, STARTUP, true);
+        let client = theme::bounds(hwnd);
+        let mut window = RECT::default();
+        GetWindowRect(hwnd, &mut window).unwrap();
+        let border_w = window.right - window.left - client.right;
+        let border_h = window.bottom - window.top - client.bottom;
+        let output = std::path::Path::new("target/settings-preview");
+        std::fs::create_dir_all(output).unwrap();
+        for (id, mode, width, height) in [
+            (LIGHT, "light", 1440, 960),
+            (DARK, "dark", 1440, 960),
+            (SYSTEM, "system", 801, 590),
+        ] {
+            choose_theme(hwnd, id);
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                width + border_w,
+                height + border_h,
+                SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+            .unwrap();
+            let r = theme::bounds(hwnd);
+            let (w, h) = (r.right, r.bottom);
+            let dc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let b = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, b);
+            background(hwnd, dc);
+            controls(&mut |id, _, _, [x, y, bw, bh], _| {
+                let child = GetDlgItem(hwnd, id).unwrap();
+                if GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 {
+                    return;
+                }
+                let pos = theme::scale(r, SIZE, x.into(), y.into(), bw.into(), bh.into());
+                let local = CreateCompatibleDC(dc);
+                let bitmap = CreateCompatibleBitmap(dc, pos.right - pos.left, pos.bottom - pos.top);
+                let prev = SelectObject(local, bitmap);
+                let dis = DRAWITEMSTRUCT {
+                    CtlID: id as u32,
+                    hDC: local,
+                    rcItem: theme::bounds(child),
+                    hwndItem: child,
+                    ..Default::default()
+                };
+                button(hwnd, LPARAM(&dis as *const _ as isize));
+                BitBlt(
+                    dc,
+                    pos.left,
+                    pos.top,
+                    pos.right - pos.left,
+                    pos.bottom - pos.top,
+                    local,
+                    0,
+                    0,
+                    SRCCOPY,
+                )
+                .unwrap();
+                SelectObject(local, prev);
+                let _ = DeleteObject(bitmap);
+                let _ = DeleteDC(local);
+            });
+            let _ = GdiFlush();
+            assert_eq!(GetPixel(dc, 2, 2), color(SIDE, state(hwnd) & NIGHT != 0));
+            let mut bgra =
+                std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+            for p in bgra.as_chunks_mut::<4>().0 {
+                p[3] = 255;
+            }
+            let img = CapturedImage {
+                origin_x: 0,
+                origin_y: 0,
+                width: w as u32,
+                height: h as u32,
+                bgra,
+            };
+            std::fs::write(
+                output.join(format!("settings-{mode}.png")),
+                img.encode_png().unwrap(),
+            )
+            .unwrap();
+            SelectObject(dc, old);
+            let _ = DeleteObject(b);
+            let _ = DeleteDC(dc);
+        }
+        DestroyWindow(hwnd).unwrap();
     }
 }

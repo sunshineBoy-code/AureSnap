@@ -5,23 +5,30 @@ use windows::Win32::{
     Foundation::{BOOL, COLORREF, HWND, LPARAM, RECT, WPARAM},
     Graphics::{Dwm::*, Gdi::*},
     System::{Registry::*, Threading::GetCurrentThreadId},
-    UI::{Controls::SetWindowTheme, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    UI::{
+        Controls::SetWindowTheme,
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        WindowsAndMessaging::*,
+    },
 };
 
 static SYSTEM: AtomicBool = AtomicBool::new(true);
 static DARK: AtomicBool = AtomicBool::new(false);
 pub const CHANGED: u32 = WM_APP + 512;
-pub const INK: u32 = 0x192538;
-pub const MUTED: u32 = 0x536365;
-pub const BG: u32 = 0xf5f2ea;
-pub const SURFACE: u32 = 0xfffefa;
-pub const LINE: u32 = 0xdadbd1;
-pub const FIELD: u32 = 0xf4f6f1;
-pub const ACCENT: u32 = 0x086960;
+pub const INK: u32 = 0x203a34;
+pub const MUTED: u32 = 0x615e52;
+pub const BG: u32 = 0xfaf5eb;
+pub const SURFACE: u32 = 0xfffcf6;
+pub const LINE: u32 = 0xdaceb8;
+pub const FIELD: u32 = 0xf7f2e7;
+pub const ACCENT: u32 = 0x195848;
 pub const PRESSED: u32 = 0x064e49;
-pub const SIDE: u32 = 0x172337;
-pub const GOLD: u32 = 0xffdc95;
-pub const SHADOW: u32 = 0xe8e4da;
+pub const SIDE: u32 = 0xf5ecdb;
+pub const GOLD: u32 = 0x79571e;
+pub const PRIMARY: u32 = 0x175743;
+pub const ON_PRIMARY: u32 = 0xfffdf7;
+pub const RIM: u32 = 0xbb9352;
+pub const SHADOW: u32 = 0xeee5d4;
 pub const TRACK: u32 = 0x9baba9;
 pub const SELECTED_EDGE: u32 = 0x77b6aa;
 pub const SELECTED: u32 = 0xdaf2ea;
@@ -34,23 +41,27 @@ pub fn dark() -> bool {
 pub fn rgb(value: u32) -> u32 {
     resolve(value, dark())
 }
-fn resolve(value: u32, dark: bool) -> u32 {
+pub(super) fn resolve(value: u32, dark: bool) -> u32 {
     if !dark {
         return value;
     }
     match value {
         INK => 0xf6f2e8,
         MUTED => 0xb3c5c5,
-        BG => 0x101923,
-        SURFACE => 0x1b2935,
-        LINE => 0x394e54,
+        BG => 0x0e1824,
+        SURFACE => 0x192532,
+        LINE => 0x394958,
         FIELD => 0x13212c,
         SELECTED => 0x194640,
         LINK => 0x8ae3cb,
         ACCENT => 0x08776c,
         WARN => 0xff929d,
         SHADOW => 0x0a1019,
-        SIDE => 0x0c1422,
+        SIDE => 0x0a1320,
+        GOLD => 0xffdc95,
+        PRIMARY => 0x63dfb0,
+        ON_PRIMARY => 0x092a26,
+        RIM => 0xb99859,
         0xfff2e2 => 0x403022,
         0x995218 | 0x88450e => 0xffcf94,
         TRACK => 0x51686e,
@@ -58,11 +69,16 @@ fn resolve(value: u32, dark: bool) -> u32 {
         _ => value,
     }
 }
+pub fn rgba(value: u32, alpha: u8) -> crate::types::ColorRgba {
+    let v = rgb(value);
+    crate::types::ColorRgba::new((v >> 16) as u8, (v >> 8) as u8, v as u8, alpha)
+}
+
 pub fn color(value: u32) -> COLORREF {
     COLORREF(rgb(value).swap_bytes() >> 8)
 }
 
-fn system_dark() -> bool {
+pub(super) fn system_dark() -> bool {
     let mut light = 1u32;
     unsafe {
         RegGetValueW(
@@ -103,17 +119,29 @@ fn update(dark: bool) {
     }
 }
 pub unsafe fn apply(hwnd: HWND) {
-    let enabled = BOOL::from(dark());
+    apply_mode(hwnd, dark());
+}
+pub(super) unsafe fn apply_mode(hwnd: HWND, night: bool) {
+    let enabled = BOOL::from(night);
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_USE_IMMERSIVE_DARK_MODE,
         (&enabled as *const BOOL).cast(),
         4,
     );
-    unsafe extern "system" fn style(child: HWND, _: LPARAM) -> BOOL {
+    // Windows 11 supports caption colors. Older systems retain native chrome.
+    for (attribute, value) in [
+        (DWMWA_CAPTION_COLOR, SIDE),
+        (DWMWA_TEXT_COLOR, INK),
+        (DWMWA_BORDER_COLOR, RIM),
+    ] {
+        let tint = COLORREF(resolve(value, night).swap_bytes() >> 8);
+        let _ = DwmSetWindowAttribute(hwnd, attribute, (&tint as *const COLORREF).cast(), 4);
+    }
+    unsafe extern "system" fn style(child: HWND, mode: LPARAM) -> BOOL {
         let _ = SetWindowTheme(
             child,
-            if dark() {
+            if mode.0 != 0 {
                 w!("DarkMode_Explorer")
             } else {
                 w!("Explorer")
@@ -122,7 +150,7 @@ pub unsafe fn apply(hwnd: HWND) {
         );
         BOOL(1)
     }
-    let _ = EnumChildWindows(hwnd, Some(style), LPARAM(0));
+    let _ = EnumChildWindows(hwnd, Some(style), LPARAM(night as isize));
     let _ = RedrawWindow(
         hwnd,
         None,
@@ -180,6 +208,26 @@ pub unsafe fn fit(hwnd: HWND, mut r: RECT) {
 }
 pub unsafe fn initialize(hwnd: HWND) {
     apply(hwnd);
+    if let Ok(module) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) {
+        for (kind, size) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let px = GetSystemMetricsForDpi(size, GetDpiForWindow(hwnd).max(96));
+            if let Ok(icon) = LoadImageW(
+                module,
+                windows::core::PCWSTR(crate::platform::tray::EMBEDDED_APP_ICON_ID as _),
+                IMAGE_ICON,
+                px,
+                px,
+                LR_SHARED,
+            ) {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(kind as usize),
+                    LPARAM(icon.0 as isize),
+                );
+            }
+        }
+    }
     let mut r = RECT::default();
     if GetWindowRect(hwnd, &mut r).is_ok() {
         fit(hwnd, r);
@@ -249,9 +297,23 @@ pub unsafe fn dialog(
     }
     None
 }
+pub unsafe fn backdrop(hwnd: HWND, dc: HDC) {
+    let mut rect = bounds(hwnd);
+    FillRect(dc, &rect, brush(dc, BG, INK));
+    let height = (GetDpiForWindow(hwnd).max(96) / 48) as i32;
+    rect.bottom = height;
+    FillRect(dc, &rect, brush(dc, RIM, INK));
+    rect.right /= 4;
+    FillRect(dc, &rect, brush(dc, PRIMARY, INK));
+}
+
 pub unsafe fn auxiliary(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<isize> {
     use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODT_BUTTON};
     match msg {
+        WM_ERASEBKGND => {
+            backdrop(hwnd, HDC(wp.0 as _));
+            Some(1)
+        }
         WM_DRAWITEM if (*(lp.0 as *const DRAWITEMSTRUCT)).CtlType == ODT_BUTTON => {
             Some(super::settings::paint::action(hwnd, lp, 1))
         }
@@ -291,6 +353,8 @@ mod tests {
                 (0xffffff, ACCENT),
                 (0xffffff, PRESSED),
                 (GOLD, SIDE),
+                (ON_PRIMARY, PRIMARY),
+                (INK, SIDE),
             ] {
                 let a = luminance(resolve(fg, dark));
                 let b = luminance(resolve(bg, dark));

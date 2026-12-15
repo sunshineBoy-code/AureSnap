@@ -131,14 +131,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 st.finish_with_image(FinishKind::Copy);
             }
         }
+        theme::CHANGED => {
+            let _ = InvalidateRect(hwnd, None, false);
+            return LRESULT(0);
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
             let mut rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut rect);
-            let bg = BrushGuard(CreateSolidBrush(theme::color(theme::BG)));
-            FillRect(dc, &rect, bg.0);
+            theme::backdrop(hwnd, dc);
             if let Ok(st) = cell.try_borrow() {
                 if let Some(s) = &st.stitcher {
                     let (w, h) = s.dimensions();

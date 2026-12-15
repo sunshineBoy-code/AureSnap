@@ -1570,6 +1570,10 @@ unsafe extern "system" fn overlay_wnd_proc(
     let cell = &*ptr;
 
     match msg {
+        crate::ui::theme::CHANGED => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             if let Ok(mut ctrl) = cell.try_borrow_mut() {
