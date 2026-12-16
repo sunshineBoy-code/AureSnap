@@ -757,6 +757,7 @@ struct Initial {
     hotkeys: Vec<String>,
     capture_history: bool,
     restore_pins: bool,
+    portrait: paint::Portrait,
 }
 thread_local! {
     static INITIAL: std::cell::RefCell<std::collections::HashMap<usize,Initial>> = std::cell::RefCell::default();
@@ -798,6 +799,9 @@ unsafe fn cancel(hwnd: HWND) {
 unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     if matches!(msg, WM_SETTINGCHANGE | super::theme::CHANGED) && state(hwnd) & READY != 0 {
         preview_theme(hwnd);
+        if msg == WM_SETTINGCHANGE {
+            paint::playback(hwnd, IsWindowVisible(hwnd).as_bool());
+        }
         return 1;
     }
     if let Some(result) = super::theme::dialog(hwnd, msg, wp, lp, SIZE, controls) {
@@ -827,14 +831,26 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                         hotkeys,
                         capture_history: cfg.capture_history,
                         restore_pins: cfg.restore_pins,
+                        portrait: paint::Portrait::new(),
                     },
                 )
             });
             show_page(hwnd, state(hwnd));
         }
         WM_CLOSE => cancel(hwnd),
+        WM_SHOWWINDOW | WM_SIZE if state(hwnd) & READY != 0 => {
+            let visible = if msg == WM_SHOWWINDOW {
+                wp.0 != 0
+            } else {
+                IsWindowVisible(hwnd).as_bool()
+            };
+            paint::playback(hwnd, visible);
+            return 0;
+        }
+        WM_TIMER if wp.0 == paint::PORTRAIT_TIMER => paint::tick(hwnd),
         WM_TIMER if wp.0 == probe::TIMER => probe::poll(hwnd),
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, paint::PORTRAIT_TIMER);
             INITIAL.with(|cache| cache.borrow_mut().remove(&(hwnd.0 as usize)));
             paint::release_art();
             probe::clear(hwnd);
