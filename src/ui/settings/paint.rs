@@ -1,7 +1,7 @@
-//! Direct2D surfaces with native text, icons and GDI fallback.
+//! Direct2D surfaces with native text, animated portraits and GDI fallback.
 use super::*;
 use crate::types::CapturedImage;
-use windows::core::PCWSTR;
+use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
@@ -161,18 +161,6 @@ struct Canvas<'a> {
 impl Canvas<'_> {
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         theme::scale(self.client, SIZE, x, y, w, h)
-    }
-    fn square(&self, x: i32, y: i32, size: i32) -> RECT {
-        let r = self.rect(x, y, size, size);
-        let side = (r.right - r.left).min(r.bottom - r.top);
-        let left = (r.right + r.left - side) / 2;
-        let top = (r.bottom + r.top - side) / 2;
-        RECT {
-            left,
-            top,
-            right: left + side,
-            bottom: top + side,
-        }
     }
     fn fill(&self, r: RECT, bg: u32) {
         if self.foreground {
@@ -334,38 +322,7 @@ impl Canvas<'_> {
             };
             // Point at the first top-down scanline of this strip, preserving its stride.
             let pixels = &image.bgra[(y * w * 4) as usize..];
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -sh,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            unsafe {
-                let saved = SaveDC(self.dc);
-                SetStretchBltMode(self.dc, HALFTONE);
-                let _ = SetBrushOrgEx(self.dc, 0, 0, None);
-                StretchDIBits(
-                    self.dc,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    x,
-                    0,
-                    sw,
-                    sh,
-                    Some(pixels.as_ptr().cast()),
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-                let _ = RestoreDC(self.dc, saved);
-            }
+            stretch(self.dc, r, pixels, w, x, sw, sh);
         });
     }
     fn rule(&self, y: i32, ornament: bool) {
@@ -393,69 +350,162 @@ impl Canvas<'_> {
             self.fill(line, RIM);
         }
     }
-    fn icon(&self, rect: RECT, background: u32) {
-        if self.layer.is_some() {
+}
+
+fn square(r: RECT) -> RECT {
+    let side = (r.right - r.left).min(r.bottom - r.top);
+    let left = (r.right + r.left - side) / 2;
+    let top = (r.bottom + r.top - side) / 2;
+    RECT {
+        left,
+        top,
+        right: left + side,
+        bottom: top + side,
+    }
+}
+
+// Both artworks are top-down 32-bit DIBs. The source may be a strip of a wider bitmap.
+fn stretch(dc: HDC, r: RECT, pixels: &[u8], stride: i32, x: i32, width: i32, height: i32) {
+    assert!(pixels.len() >= stride as usize * height as usize * 4);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: stride,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let saved = SaveDC(dc);
+        SetStretchBltMode(dc, HALFTONE);
+        let _ = SetBrushOrgEx(dc, 0, 0, None);
+        StretchDIBits(
+            dc,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            x,
+            0,
+            width,
+            height,
+            Some(pixels.as_ptr().cast()),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        let _ = RestoreDC(dc, saved);
+    }
+}
+
+pub(super) const PORTRAIT_TIMER: usize = 302;
+const FRAME_MS: u32 = 40;
+
+pub(super) struct Portrait {
+    strip: CapturedImage,
+    pixels: Vec<u8>,
+    started: Option<Instant>,
+}
+
+impl Portrait {
+    pub(super) fn new() -> Self {
+        let strip =
+            CapturedImage::decode_png(include_bytes!("../../../assets/settings-portrait.png"))
+                .expect("embedded settings portrait");
+        let pixels = vec![0; strip.width as usize * strip.width as usize * 4];
+        Self {
+            strip,
+            pixels,
+            started: None,
+        }
+    }
+
+    // Consecutive PNG scanlines hold the same row across time, so the
+    // PNG Up filter compresses stationary details without a video decoder.
+    fn compose(&mut self, elapsed_ms: u128, backdrop: u32) -> &[u8] {
+        let side = self.strip.width as usize;
+        let frames = self.strip.height as usize / side;
+        let index = (elapsed_ms / u128::from(FRAME_MS) % frames as u128) as usize;
+        let row = side * 4;
+        let bg = backdrop.to_le_bytes();
+        for (src, dst) in self
+            .strip
+            .bgra
+            .chunks_exact(frames * row)
+            .zip(self.pixels.chunks_exact_mut(row))
+        {
+            let line = &src[index * row..][..row];
+            dst.copy_from_slice(line);
+            for px in dst.as_chunks_mut::<4>().0 {
+                let alpha = u16::from(px[3]);
+                if alpha != 255 {
+                    for i in 0..3 {
+                        px[i] =
+                            ((u16::from(px[i]) * alpha + u16::from(bg[i]) * (255 - alpha) + 127)
+                                / 255) as u8;
+                    }
+                }
+            }
+        }
+        &self.pixels
+    }
+}
+
+pub(super) unsafe fn playback(hwnd: HWND, visible: bool) {
+    let mut enabled = windows::Win32::Foundation::BOOL::default();
+    let play = visible
+        && !IsIconic(hwnd).as_bool()
+        && SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            Default::default(),
+        )
+        .is_ok()
+        && enabled.as_bool();
+    INITIAL.with_borrow_mut(|windows| {
+        if let Some(window) = windows.get_mut(&(hwnd.0 as usize)) {
+            let start = &mut window.portrait.started;
+            if play && start.is_none() && SetTimer(hwnd, PORTRAIT_TIMER, FRAME_MS, None) != 0 {
+                *start = Some(Instant::now());
+            } else if !play && start.take().is_some() {
+                let _ = KillTimer(hwnd, PORTRAIT_TIMER);
+            }
+        }
+    });
+}
+
+unsafe fn portraits(hwnd: HWND, dc: HDC) {
+    let flags = state(hwnd);
+    let client = theme::bounds(hwnd);
+    INITIAL.with_borrow_mut(|windows| {
+        let Some(window) = windows.get_mut(&(hwnd.0 as usize)) else {
             return;
+        };
+        let portrait = &mut window.portrait;
+        let elapsed = portrait.started.map_or(0, |t| t.elapsed().as_millis());
+        let side = portrait.strip.width as i32;
+        let mut draw = |x, y, size, bg| {
+            let rect = square(theme::scale(client, SIZE, x, y, size, size));
+            let pixels = portrait.compose(elapsed, theme::resolve(bg, flags & NIGHT != 0));
+            stretch(dc, rect, pixels, side, 0, side, side);
+        };
+        draw(9, 10, 55, SIDE);
+        if flags & PAGE_MASK == 7 {
+            draw(155, 55, 44, SURFACE);
         }
-        // The next ICO frame below 256 is only 64 px. Composite the largest
-        // frame onto the actual panel color before downsampling the portrait.
-        const SIZE_PX: i32 = 256;
-        unsafe {
-            let module =
-                windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
-            let Ok(icon) = LoadImageW(
-                module,
-                PCWSTR(tray::EMBEDDED_APP_ICON_ID as _),
-                IMAGE_ICON,
-                SIZE_PX,
-                SIZE_PX,
-                LR_SHARED,
-            ) else {
-                return;
-            };
-            let source = CreateCompatibleDC(self.dc);
-            let bitmap = CreateCompatibleBitmap(self.dc, SIZE_PX, SIZE_PX);
-            let previous = SelectObject(source, bitmap);
-            let bounds = RECT {
-                left: 0,
-                top: 0,
-                right: SIZE_PX,
-                bottom: SIZE_PX,
-            };
-            SetDCBrushColor(source, color(background, self.night));
-            FillRect(source, &bounds, HBRUSH(GetStockObject(DC_BRUSH).0));
-            let _ = DrawIconEx(
-                source,
-                0,
-                0,
-                HICON(icon.0),
-                SIZE_PX,
-                SIZE_PX,
-                0,
-                None,
-                DI_NORMAL,
-            );
-            let saved = SaveDC(self.dc);
-            SetStretchBltMode(self.dc, HALFTONE);
-            let _ = SetBrushOrgEx(self.dc, 0, 0, None);
-            let _ = StretchBlt(
-                self.dc,
-                rect.left,
-                rect.top,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                source,
-                0,
-                0,
-                SIZE_PX,
-                SIZE_PX,
-                SRCCOPY,
-            );
-            let _ = RestoreDC(self.dc, saved);
-            SelectObject(source, previous);
-            let _ = DeleteObject(bitmap);
-            let _ = DeleteDC(source);
-        }
+    });
+}
+
+// Blit only the two opaque squares. A full WM_PAINT also restores the current frame.
+pub(super) unsafe fn tick(hwnd: HWND) {
+    let dc = GetDC(hwnd);
+    if !dc.is_invalid() {
+        portraits(hwnd, dc);
+        ReleaseDC(hwnd, dc);
     }
 }
 
@@ -469,6 +519,7 @@ pub(super) unsafe fn window(hwnd: HWND) -> isize {
 
 unsafe fn background(hwnd: HWND, dc: HDC) {
     paint(hwnd, dc, theme::bounds(hwnd), true, |c| draw_page(hwnd, c));
+    portraits(hwnd, dc);
 }
 fn draw_page(hwnd: HWND, c: &Canvas) {
     let flags = state(hwnd);
@@ -476,7 +527,6 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
     c.fill(c.client, BG);
     c.fill(c.rect(0, 0, 130, 354), SIDE);
     let heading = if c.night { GOLD } else { INK };
-    c.icon(c.square(9, 10, 55), SIDE);
     c.text(c.rect(67, 22, 62, 20), "AureSnap", 20, heading, false);
     c.text(c.rect(68, 42, 60, 14), "设置中心", 15, INK, false);
     c.landscape(c.rect(0, 269, 130, 85), true);
@@ -657,7 +707,6 @@ fn draw_page(hwnd: HWND, c: &Canvas) {
         }
         _ => {
             c.card(43, 126);
-            c.icon(c.square(155, 55, 44), SURFACE);
             c.text(c.rect(205, 64, 270, 19), "AureSnap", 20, INK, false);
             c.text(
                 c.rect(205, 85, 257, 16),
@@ -772,7 +821,7 @@ fn appearance(c: &Canvas, r: RECT, id: i32, selected: bool, pressed: bool, label
     c.rounded(c.rect(7, 8, 104, 60), LINE, LINE, 6);
     miniature(c, id);
     let x = if id == SYSTEM { 31 } else { 40 };
-    let mark = c.square(x, 73, 10);
+    let mark = square(c.rect(x, 73, 10, 10));
     if selected {
         c.rounded(mark, PRIMARY, PRIMARY, 18);
         c.symbol(mark, 0xe73e, 11, ON_PRIMARY);
@@ -988,6 +1037,25 @@ unsafe fn focus(dis: &DRAWITEMSTRUCT) {
         let mut focus = r;
         let _ = InflateRect(&mut focus, -4, -4);
         let _ = DrawFocusRect(dis.hDC, &focus);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn portrait_loops_and_blends_with_the_active_panel() {
+    let mut portrait = Portrait::new();
+    let first = portrait.compose(0, SIDE).to_vec();
+    assert_eq!(&first[..3], &SIDE.to_le_bytes()[..3]);
+    assert!(portrait.compose(39, SIDE) == first);
+    assert!(portrait.compose(40, SIDE) != first);
+    assert!(portrait.compose(5280, SIDE) == first);
+    let night = theme::resolve(SIDE, true);
+    let center = first.len() / 2 + 2 * portrait.strip.width as usize;
+    let dark = portrait.compose(0, night);
+    assert_eq!(&dark[..3], &night.to_le_bytes()[..3]);
+    // The portrait itself is slightly translucent, unlike the fully clear corners.
+    for i in center..center + 3 {
+        assert!(dark[i].abs_diff(first[i]) <= 3);
     }
 }
 

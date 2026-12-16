@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/hg_prism_256.png" width="128" alt="AureSnap">
+<img src="assets/ink-portrait/auresnap-motion-preview.gif" width="156" alt="AureSnap 青玉流光动态标志">
 
 # AureSnap
 
