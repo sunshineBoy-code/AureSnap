@@ -368,7 +368,7 @@ fn composite_alpha_over_white(bgra: &[u8]) -> Vec<u8> {
 }
 
 /// Resamples an opaque BGRA image using center-aligned bilinear interpolation.
-fn bilinear_resize_bgra(
+pub(crate) fn bilinear_resize_bgra(
     src_w: u32,
     src_h: u32,
     src: &[u8],
