@@ -20,6 +20,8 @@ use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*};
 
+mod picture;
+
 const QUESTION: i32 = 10;
 const OUTPUT: i32 = 11;
 const STATUS: i32 = 12;
@@ -28,6 +30,8 @@ const FORMULA: i32 = 14;
 const COPY: i32 = 15;
 const CLEAR: i32 = 16;
 const CONFIGURE: i32 = 17;
+const REDACT: i32 = 18;
+const TRANSLATE_IMAGE: i32 = 19;
 const TIMER: usize = 307;
 
 struct Pending {
@@ -58,30 +62,26 @@ fn controls(add: &mut super::theme::AddControl<'_>) {
         LABEL,
         0,
         [14, 11, 372, 14],
-        "选区分析    ·    使用「文字识别」中的自定义视觉模型",
+        "选区分析    ·    图片工具可选本机 OCR 或自定义视觉模型",
     );
-    add(
-        TABLE,
-        BUTTON,
-        BS_OWNERDRAW,
-        [14, 30, 92, 21],
-        "识别表格 (TSV)",
-    );
-    add(
-        FORMULA,
-        BUTTON,
-        BS_OWNERDRAW,
-        [112, 30, 98, 21],
-        "识别公式 (LaTeX)",
-    );
+    add(TABLE, BUTTON, BS_OWNERDRAW, [14, 30, 68, 21], "识别表格");
+    add(FORMULA, BUTTON, BS_OWNERDRAW, [88, 30, 68, 21], "识别公式");
     add(
         CONFIGURE,
         BUTTON,
         BS_OWNERDRAW,
-        [216, 30, 76, 21],
+        [310, 30, 76, 21],
         "模型设置",
     );
-    add(CLEAR, BUTTON, BS_OWNERDRAW, [298, 30, 88, 21], "清空对话");
+    add(REDACT, BUTTON, BS_OWNERDRAW, [162, 30, 68, 21], "智能打码");
+    add(
+        TRANSLATE_IMAGE,
+        BUTTON,
+        BS_OWNERDRAW,
+        [236, 30, 68, 21],
+        "图片翻译",
+    );
+    add(CLEAR, BUTTON, BS_OWNERDRAW, [99, 260, 78, 21], "清空对话");
     add(
         202,
         LABEL,
@@ -126,7 +126,16 @@ unsafe fn enable(hwnd: HWND, id: i32, on: bool) {
 }
 
 unsafe fn busy(hwnd: HWND, waiting: bool) {
-    for id in [TABLE, FORMULA, QUESTION, 1, CLEAR, CONFIGURE] {
+    for id in [
+        TABLE,
+        FORMULA,
+        REDACT,
+        TRANSLATE_IMAGE,
+        QUESTION,
+        1,
+        CLEAR,
+        CONFIGURE,
+    ] {
         enable(hwnd, id, !waiting);
     }
 }
@@ -254,7 +263,7 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             set(
                 hwnd,
                 STATUS,
-                "首次使用请点击模型设置，在文字识别页启用自定义视觉模型。",
+                "图片工具可直接使用。表格、公式与问答需先设置视觉模型。",
             );
         }
         if let Ok(control) = GetDlgItem(hwnd, QUESTION) {
@@ -284,6 +293,12 @@ unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 };
                 if let Err(e) = start(hwnd, cell, task) {
                     set(hwnd, STATUS, e);
+                }
+            }
+            REDACT | TRANSLATE_IMAGE => {
+                let image = Arc::clone(&cell.borrow().image);
+                if let Err(error) = picture::show(hwnd, image, wp.0 as i32 == REDACT) {
+                    set(hwnd, STATUS, error);
                 }
             }
             CONFIGURE => {
@@ -388,7 +403,17 @@ fn native_dialog_displays_answers_and_clears_history() {
             LPARAM(&state as *const _ as isize),
         )
         .unwrap();
-        for id in [TABLE, FORMULA, QUESTION, OUTPUT, STATUS, COPY, CLEAR] {
+        for id in [
+            TABLE,
+            FORMULA,
+            REDACT,
+            TRANSLATE_IMAGE,
+            QUESTION,
+            OUTPUT,
+            STATUS,
+            COPY,
+            CLEAR,
+        ] {
             assert!(GetDlgItem(hwnd, id).is_ok());
         }
         for i in 0..4 {

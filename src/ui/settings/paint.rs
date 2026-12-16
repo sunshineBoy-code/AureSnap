@@ -365,7 +365,15 @@ fn square(r: RECT) -> RECT {
 }
 
 // Both artworks are top-down 32-bit DIBs. The source may be a strip of a wider bitmap.
-fn stretch(dc: HDC, r: RECT, pixels: &[u8], stride: i32, x: i32, width: i32, height: i32) {
+pub(in crate::ui) fn stretch(
+    dc: HDC,
+    r: RECT,
+    pixels: &[u8],
+    stride: i32,
+    x: i32,
+    width: i32,
+    height: i32,
+) {
     assert!(pixels.len() >= stride as usize * height as usize * 4);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {

@@ -1,5 +1,7 @@
 //! CPU rasterization of vector annotations onto `CapturedImage` BGRA buffers.
 
+pub(crate) mod picture;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 

@@ -485,7 +485,7 @@ unsafe fn pick(hwnd: HWND, id: i32) {
     }
 }
 
-unsafe fn popup<'a>(
+pub(super) unsafe fn popup<'a>(
     hwnd: HWND,
     id: i32,
     labels: impl Iterator<Item = &'a str>,
